@@ -8,6 +8,7 @@
 //! symbol timing from the sync pattern -> per-slot timing re-sync
 //! (sound-card clock drift) -> non-coherent tone energy decision -> RS -> CRC.
 
+use crate::analog;
 use crate::config::ModemConfig;
 use crate::frame::{self, Frame, BURST_SYNC, FRAME_SYNC, SYNC_BITS};
 use rustfft::{num_complex::Complex, FftPlanner};
@@ -26,6 +27,11 @@ fn frame_sync_bits() -> Vec<u8> {
 
 /// Frame payloads per lane (all lanes must have the same number of slots).
 pub fn modulate(cfg: &ModemConfig, lanes: &[Vec<Frame>]) -> Vec<f32> {
+    modulate_ext(cfg, lanes, None)
+}
+
+/// Like `modulate`, optionally followed by analogue unit slots (see `analog.rs`).
+pub fn modulate_ext(cfg: &ModemConfig, lanes: &[Vec<Frame>], analog: Option<&[analog::Unit]>) -> Vec<f32> {
     assert_eq!(lanes.len(), cfg.lanes);
     let sps = cfg.samples_per_symbol();
     let fs = cfg.sample_rate as f32;
@@ -44,19 +50,42 @@ pub fn modulate(cfg: &ModemConfig, lanes: &[Vec<Frame>]) -> Vec<f32> {
         })
         .collect();
     let nsym = lane_bits[0].len();
-    let mut out = vec![0f32; nsym * sps];
+    let nd = nsym * sps;
+    let na = analog.map_or(0, |u| (u.len().div_ceil(cfg.lanes) * analog::UNIT_TOTAL + analog::TAIL_PX) * sps);
+    let mut out = vec![0f32; nd + na];
     for (lane, bits) in lane_bits.iter().enumerate() {
         // Spread start phases to lower the crest factor of the summed lanes.
         let mut ph = (lane * lane) as f32 * 0.7;
+        let mut put = |f: f32, i: usize| {
+            out[i] += ph.sin();
+            ph += TAU * f / fs;
+            if ph > TAU {
+                ph -= TAU;
+            }
+        };
         for (s, &bit) in bits.iter().enumerate() {
             let f = if bit == 1 { cfg.mark(lane) } else { cfg.space(lane) };
-            let dph = TAU * f / fs;
             for n in 0..sps {
-                out[s * sps + n] += ph.sin();
-                ph += dph;
-                if ph > TAU {
-                    ph -= TAU;
-                }
+                put(f, s * sps + n);
+            }
+        }
+        if let Some(units) = analog {
+            // pixel staircase, lightly smoothed so the FM spectrum stays inside the lane
+            let px = analog::lane_pixel_freqs(cfg, lane, units);
+            let stair: Vec<f32> = px.iter().flat_map(|&f| std::iter::repeat(f).take(sps)).collect();
+            let m = (sps / 4).max(1);
+            let mut padded = vec![stair[0]; m];
+            padded.extend(&stair);
+            padded.extend(std::iter::repeat(*stair.last().unwrap()).take(m));
+            let mut csum = vec![0f64; padded.len() + 1];
+            for (i, v) in padded.iter().enumerate() {
+                csum[i + 1] = csum[i] + *v as f64;
+            }
+            for i in 0..stair.len() {
+                // window of m samples centred on i (padded index = i + m)
+                let lo = i + m - m / 2;
+                let f = ((csum[lo + m] - csum[lo]) / m as f64) as f32;
+                put(f, nd + i);
             }
         }
     }
@@ -91,6 +120,8 @@ pub enum RxEvent {
     BurstStart { sample: usize, freq_offset: f32, snr_db: f32 },
     Frame { slot: usize, lane: usize, frame: Frame },
     FrameLost { slot: usize, lane: usize },
+    /// One scanned analogue unit (no error correction). `slot` counts from 1 (slot 0 is the header).
+    Analog { slot: usize, lane: usize, unit: usize, data: Vec<u8> },
     /// `complete`: the burst really ended (all slots or carrier gone), not just the end of the buffer.
     BurstEnd { sample: usize, complete: bool },
 }
@@ -314,8 +345,12 @@ pub fn demodulate(cfg: &ModemConfig, x: &[f32]) -> Vec<RxEvent> {
         let mut slot = 0;
         let mut slot_pos = t0 + tail.len() * sps;
         let mut complete = false;
+        let mut analog_tiles: Option<usize> = None;
         loop {
             let predicted = prev + prev_syms * sps as f64 * scale;
+            if analog_tiles.is_some() {
+                break;
+            }
             if slots_total.is_some_and(|n| slot >= n) {
                 complete = true;
                 break;
@@ -359,6 +394,9 @@ pub fn demodulate(cfg: &ModemConfig, x: &[f32]) -> Vec<RxEvent> {
                     Some(f) => {
                         if let frame::Body::Header(h) = &f.body {
                             slots_total = Some(h.burst_frames as usize);
+                            if h.codec == crate::codec::Codec::Analog {
+                                analog_tiles = Some(h.tiles as usize);
+                            }
                         }
                         ev.push(RxEvent::Frame { slot, lane, frame: f });
                     }
@@ -369,6 +407,14 @@ pub fn demodulate(cfg: &ModemConfig, x: &[f32]) -> Vec<RxEvent> {
             prev_syms = cfg.frame_symbols() as f64;
             slot_pos = (p as f64 + nominal_slot * scale) as usize;
             slot += 1;
+        }
+        if let Some(tiles) = analog_tiles {
+            let r = analog::demodulate_units(cfg, x, off, slot_pos as f64, scale, tiles);
+            for u in r.units {
+                ev.push(RxEvent::Analog { slot: u.slot, lane: u.lane, unit: u.unit, data: u.data });
+            }
+            slot_pos = r.end;
+            complete = r.complete;
         }
         ev.push(RxEvent::BurstEnd { sample: slot_pos.min(x.len()), complete });
         pos = slot_pos.max(last);

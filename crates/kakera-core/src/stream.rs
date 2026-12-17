@@ -110,6 +110,11 @@ impl StreamRx {
                         out.push(RxEvent::FrameLost { slot, lane });
                     }
                 }
+                RxEvent::Analog { slot, lane, unit, ref data } => {
+                    if self.seen.insert((burst_key, slot, lane)) {
+                        out.push(RxEvent::Analog { slot, lane, unit, data: data.clone() });
+                    }
+                }
                 RxEvent::BurstEnd { sample, complete } => {
                     if complete {
                         open_burst_start = None;

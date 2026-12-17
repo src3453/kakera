@@ -1,5 +1,5 @@
 <script lang="ts">
-  // アナログ針メーター。value が null のときは針を左端に戻して薄く表示する
+  // 横型メーター。value が null のときは空にして薄く表示する
   let {
     label,
     value,
@@ -18,100 +18,94 @@
     zones?: { from: number; to: number; color: string }[];
   } = $props();
 
-  const CX = 60;
-  const CY = 58;
-  const R = 44;
-  const SWEEP = 120; // 左右 ±60°
-  const frac = (v: number) => Math.min(1, Math.max(0, (v - min) / (max - min)));
-  const angle = (v: number) => -SWEEP / 2 + SWEEP * frac(v); // 0° = 真上
-  const pt = (v: number, r: number) => {
-    const a = (angle(v) * Math.PI) / 180;
-    return { x: CX + r * Math.sin(a), y: CY - r * Math.cos(a) };
-  };
-  const arc = (a: number, b: number, r: number) => {
-    const p = pt(a, r);
-    const q = pt(b, r);
-    return `M${p.x.toFixed(2)} ${p.y.toFixed(2)} A${r} ${r} 0 0 1 ${q.x.toFixed(2)} ${q.y.toFixed(2)}`;
-  };
-  const rot = $derived(angle(value ?? min));
+  const pct = (v: number) => Math.min(100, Math.max(0, ((v - min) / (max - min)) * 100));
 </script>
 
 <div class="meter" class:idle={value == null}>
-  <svg viewBox="0 0 120 74" role="img" aria-label="{label} {value == null ? '-' : value.toFixed(0)} {unit}">
-    <path d={arc(min, max, R)} class="track" />
-    {#each zones as z}
-      <path d={arc(z.from, z.to, R)} class="zone" stroke={z.color} />
-    {/each}
-    {#each ticks as tk}
-      {@const a = pt(tk, R + 3)}
-      {@const b = pt(tk, R - 5)}
-      {@const c = pt(tk, R + 10)}
-      <line x1={a.x} y1={a.y} x2={b.x} y2={b.y} class="tick" />
-      <text x={c.x} y={c.y} class="tl">{tk}</text>
-    {/each}
-    <g class="needle" style:transform="rotate({rot}deg)" style:transform-origin="{CX}px {CY}px">
-      <line x1={CX} y1={CY + 4} x2={CX} y2={CY - R + 2} />
-    </g>
-    <circle cx={CX} cy={CY} r="3.5" class="hub" />
-  </svg>
-  <div class="cap"><span class="lbl">{label}</span> <span class="val num">{value == null ? "—" : value.toFixed(0)}</span> <span class="lbl">{unit}</span></div>
+  <span class="lbl name">{label}</span>
+  <div class="scale">
+    <div class="bar">
+      {#each zones as z}
+        <i class="zone" style:left="{pct(z.from)}%" style:width="{pct(z.to) - pct(z.from)}%" style:background={z.color}></i>
+      {/each}
+      <i class="fill" style:width="{value == null ? 0 : pct(value)}%"></i>
+      {#if value != null}<i class="needle" style:left="{pct(value)}%"></i>{/if}
+    </div>
+    <div class="ticks">
+      {#each ticks as tk}
+        <span style:left="{pct(tk)}%">{tk}</span>
+      {/each}
+    </div>
+  </div>
+  <span class="val num"><b>{value == null ? "—" : value.toFixed(0)}</b> <span class="lbl">{unit}</span></span>
 </div>
 
 <style>
   .meter {
-    width: 132px;
-    flex: none;
+    display: grid;
+    grid-template-columns: 3.2em minmax(120px, 260px) 6em;
+    align-items: start;
+    gap: 10px;
   }
-  .meter.idle svg {
+  .meter.idle .scale {
     opacity: 0.5;
   }
-  svg {
-    display: block;
-    width: 100%;
-    height: auto;
-    overflow: visible;
+  .name {
+    line-height: 12px;
   }
-  .track,
-  .zone {
-    fill: none;
-    stroke-width: 4;
-  }
-  .track {
-    stroke: var(--line);
+  .bar {
+    position: relative;
+    height: 12px;
+    background: var(--line);
+    border-radius: 2px;
+    overflow: hidden;
   }
   .zone {
-    opacity: 0.85;
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    opacity: 0.35;
   }
-  .tick {
-    stroke: var(--muted);
-    stroke-width: 0.8;
-  }
-  .tl {
-    fill: var(--muted);
-    font-size: 6.5px;
-    text-anchor: middle;
-    dominant-baseline: middle;
+  .fill {
+    position: absolute;
+    left: 0;
+    top: 3px;
+    bottom: 3px;
+    background: var(--text);
+    opacity: 0.35;
+    transition: width 0.15s ease-out;
   }
   .needle {
-    transition: transform 0.18s ease-out;
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    margin-left: -1px;
+    background: var(--text);
+    transition: left 0.15s ease-out;
   }
-  .needle line {
-    stroke: var(--text);
-    stroke-width: 1.4;
-    stroke-linecap: round;
+  .ticks {
+    position: relative;
+    height: 12px;
+    margin-top: 2px;
+    color: var(--muted);
+    font-size: 10px;
   }
-  .hub {
-    fill: var(--text);
+  .ticks span {
+    position: absolute;
+    transform: translateX(-50%);
   }
-  .cap {
-    text-align: center;
-    font-size: 12px;
-    margin-top: -2px;
+  .ticks span:first-child {
+    transform: none;
+  }
+  .ticks span:last-child {
+    transform: translateX(-100%);
   }
   .lbl {
     color: var(--muted);
   }
   .val {
-    font-weight: 600;
+    line-height: 12px;
+    white-space: nowrap;
   }
 </style>

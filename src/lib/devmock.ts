@@ -86,6 +86,7 @@ export function installDevMock() {
       session: 77,
       tiles: 300,
       tile_size: 16,
+      analog: false,
       received: 292,
       missing,
       missing_ranges: "83-86,103-106",

@@ -1,4 +1,4 @@
-export type Codec = "Dct16" | "Raw8";
+export type Codec = "Dct16" | "Raw8" | "Analog";
 export type Order = "Raster" | "Interleaved" | "CenterOut" | { Random: { seed: number } } | { List: number[] };
 export type ModemConfig = {
   sample_rate: number;
@@ -71,6 +71,7 @@ export type RxStatus = {
   session: number | null;
   tiles: number;
   tile_size: number;
+  analog: boolean;
   received: number;
   missing: number[];
   missing_ranges: string;

@@ -332,6 +332,9 @@ impl Shared {
         let (to, session, missing, bad) = {
             let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
             let h = rx.asm.header.as_ref().ok_or("まだ画像ヘッダーを受信していません")?;
+            if h.codec == codec::Codec::Analog {
+                return Err("アナログ方式は誤り訂正も再送要求もありません".into());
+            }
             (h.callsign.clone(), rx.asm.session.unwrap_or(0), rx.asm.missing(), rx.asm.bad_lanes())
         };
         self.log("tx", format!("再送要求 → {to}: {} タイル", missing.len()));
@@ -471,6 +474,7 @@ impl Shared {
                     Body::Fill => {}
                 },
                 RxEvent::FrameLost { .. } => {}
+                RxEvent::Analog { .. } => rx.image_rev += 1,
                 RxEvent::BurstEnd { .. } => {
                     rx.receiving = false;
                     let total = rx.asm.header.as_ref().map(|h| h.tiles).unwrap_or(0);
@@ -619,6 +623,8 @@ pub struct RxStatus {
     pub session: Option<u16>,
     pub tiles: u32,
     pub tile_size: u32,
+    /// analogue picture (no re-send requests possible)
+    pub analog: bool,
     pub received: usize,
     pub missing: Vec<u16>,
     pub missing_ranges: String,
@@ -652,6 +658,7 @@ impl Shared {
             session: rx.asm.session,
             tiles: h.map(|h| h.tiles as u32).unwrap_or(0),
             tile_size: h.map(|h| h.codec.tile_size()).unwrap_or(16),
+            analog: h.is_some_and(|h| h.codec == codec::Codec::Analog),
             received: rx.asm.received.len(),
             missing_ranges: fmt_ranges(&missing),
             missing,

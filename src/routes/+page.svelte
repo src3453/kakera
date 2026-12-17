@@ -20,6 +20,7 @@
   let txError = $state<string | null>(null);
 
   let rx = $state<RxStatus | null>(null);
+  let drawer = $state(false);
   let rxPng = $state<Uint8Array | null>(null);
   let log = $state<LogEntry[]>([]);
   let lastLog = 0;
@@ -206,11 +207,13 @@
           <select bind:value={settings.image.codec} onchange={save}>
             <option value="Dct16">{t("tx.codec.dct16", "DCT 16x16 (圧縮)")}</option>
             <option value="Raw8">{t("tx.codec.raw8", "無圧縮 8x8 RGB332")}</option>
+            <option value="Analog">{t("tx.codec.analog", "アナログ FM (Y/C 走査・誤り訂正なし)")}</option>
           </select>
         </label>
         <label class="field">
           <span>{t("tx.order", "送る順番")}</span>
           <select
+            disabled={settings.image.codec === "Analog"}
             value={orderId(settings.image.order)}
             onchange={(e) => {
               settings!.image.order = ORDERS.find((o) => o.id === e.currentTarget.value)!.value;
@@ -279,6 +282,24 @@
 
       <Waterfall modem={settings.modem} top={rx?.spectrum_top ?? 3000} running={!!rx?.running} offset={rx?.receiving ? (rx?.offset_hz ?? 0) : 0} />
 
+      <div class="stage">
+        <TileImage
+          png={rxPng}
+          width={rx?.width || 1}
+          height={rx?.height || 1}
+          tileSize={rx?.tile_size ?? 16}
+          missing={rx?.missing ?? []}
+          placeholder={t("rx.none", "まだ何も受信していません")}
+        />
+
+
+        <button class="handle" class:open={drawer} onclick={() => (drawer = !drawer)} aria-expanded={drawer}>
+          {#if rx?.callsign}<strong>{rx.callsign}</strong> <span class="num">{rx.received}/{rx.tiles}</span>{/if}
+          {#if rx?.snr_db != null}<span class="num">SNR {rx.snr_db.toFixed(0)} dB</span>{/if}
+          <span>{t("rx.info", "情報")} {drawer ? "▼" : "▲"}</span>
+        </button>
+        <div class="drawer" class:open={drawer} inert={!drawer}>
+          <button class="close" onclick={() => (drawer = false)}>{t("rx.info", "情報")} ▼</button>
       <div class="meters">
         <Meter
           label={t("rx.levelLabel", "入力")}
@@ -307,15 +328,6 @@
         </div>
       </div>
 
-      <TileImage
-        png={rxPng}
-        width={rx?.width || 1}
-        height={rx?.height || 1}
-        tileSize={rx?.tile_size ?? 16}
-        missing={rx?.missing ?? []}
-        placeholder={t("rx.none", "まだ何も受信していません")}
-      />
-
       {#if rx?.callsign}
         <div class="rxinfo">
           <span><span class="muted">{t("rx.from", "送信局")}</span> <strong>{rx.callsign}</strong></span>
@@ -330,8 +342,11 @@
         {/if}
       {/if}
 
+        </div>
+      </div>
+
       <div class="actions">
-        <button class="primary" disabled={!rx?.callsign || !rx.missing.length || busyTx || noCall} onclick={() => run("send_nak")}>
+        <button class="primary" disabled={!rx?.callsign || rx.analog || !rx.missing.length || busyTx || noCall} onclick={() => run("send_nak")}>
           {t("rx.nak", "未受信タイルの再送を要求")}
         </button>
         <button disabled={!rx?.callsign} onclick={saveRx}>{t("rx.save", "画像を保存…")}</button>
@@ -540,17 +555,64 @@
     color: var(--ok);
     font-weight: 600;
   }
+  .stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .handle {
+    position: absolute;
+    right: 10px;
+    bottom: 10px;
+    z-index: 2;
+    display: flex;
+    gap: 10px;
+    align-items: baseline;
+    padding: 3px 10px;
+    font-size: 12px;
+    background: rgba(29, 31, 37, 0.85);
+    backdrop-filter: blur(4px);
+  }
+  .drawer {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 3;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px;
+    background: var(--panel);
+    border-top: 1px solid var(--line);
+    box-shadow: 0 -6px 18px rgba(0, 0, 0, 0.45);
+    transform: translateY(100%);
+    visibility: hidden;
+    transition: transform 0.18s ease-out, visibility 0.18s;
+  }
+  .drawer.open {
+    transform: none;
+    visibility: visible;
+  }
+  .close {
+    align-self: flex-end;
+    padding: 2px 10px;
+    font-size: 12px;
+  }
+  .handle.open {
+    visibility: hidden;
+  }
   .meters {
     display: flex;
-    flex-wrap: wrap;
-    gap: 18px;
-    align-items: flex-end;
+    flex-direction: column;
+    gap: 6px;
   }
   .meter-text {
     display: flex;
-    flex-direction: column;
-    gap: 2px;
-    align-self: center;
+    gap: 14px;
   }
   .rxinfo {
     display: flex;

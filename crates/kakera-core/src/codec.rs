@@ -4,6 +4,8 @@
 //! * `Dct16`: 16x16 tile, YCbCr 4:2:0, 8x8 DCT, JPEG luminance/chrominance
 //!   quantisation tables scaled by quality, Exp-Golomb entropy coding.
 //! * `Raw8`:  8x8 tile, RGB332 (1 byte / pixel, 64 bytes / tile). No compression.
+//! * `Analog`: 16x16 tile scanned as Y (256) + Cb (64) + Cr (64) samples. The samples are
+//!   not sent as bits but as FM-modulated analogue levels (see `analog.rs`); no error correction.
 
 use image::{Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
@@ -12,12 +14,13 @@ use serde::{Deserialize, Serialize};
 pub enum Codec {
     Dct16 = 0,
     Raw8 = 1,
+    Analog = 2,
 }
 
 impl Codec {
     pub fn tile_size(self) -> u32 {
         match self {
-            Codec::Dct16 => 16,
+            Codec::Dct16 | Codec::Analog => 16,
             Codec::Raw8 => 8,
         }
     }
@@ -25,6 +28,7 @@ impl Codec {
         match v {
             0 => Some(Codec::Dct16),
             1 => Some(Codec::Raw8),
+            2 => Some(Codec::Analog),
             _ => None,
         }
     }
@@ -186,11 +190,11 @@ fn idct(f: &[f32; 64], c: &[[f32; 8]; 8]) -> [f32; 64] {
     out
 }
 
-fn get_px(img: &RgbImage, x: u32, y: u32) -> [f32; 3] {
+pub(crate) fn get_px(img: &RgbImage, x: u32, y: u32) -> [f32; 3] {
     let p = img.get_pixel(x.min(img.width() - 1), y.min(img.height() - 1));
     [p[0] as f32, p[1] as f32, p[2] as f32]
 }
-fn rgb_to_ycc(p: [f32; 3]) -> [f32; 3] {
+pub(crate) fn rgb_to_ycc(p: [f32; 3]) -> [f32; 3] {
     let [r, g, b] = p;
     [
         0.299 * r + 0.587 * g + 0.114 * b,
@@ -198,7 +202,7 @@ fn rgb_to_ycc(p: [f32; 3]) -> [f32; 3] {
         0.5 * r - 0.418_688 * g - 0.081_312 * b + 128.0,
     ]
 }
-fn ycc_to_rgb(y: f32, cb: f32, cr: f32) -> [u8; 3] {
+pub(crate) fn ycc_to_rgb(y: f32, cb: f32, cr: f32) -> [u8; 3] {
     let cb = cb - 128.0;
     let cr = cr - 128.0;
     [
@@ -329,6 +333,7 @@ pub fn encode_tile(img: &RgbImage, codec: Codec, index: u32, quality: u8, max_by
                 q = q.max(1);
             }
         }
+        Codec::Analog => crate::analog::encode_tile(img, tx, ty),
         Codec::Raw8 => {
             let mut v = Vec::with_capacity(64);
             for y in 0..8 {
@@ -350,6 +355,8 @@ pub fn decode_tile(data: &[u8], codec: Codec, index: u32, img: &mut RgbImage) ->
     let ty = index / tiles_x(img.width(), codec);
     match codec {
         Codec::Dct16 => decode_dct(data, img, tx, ty).is_some(),
+        // analogue tiles arrive as unit scans, not as standalone fragments
+        Codec::Analog => false,
         Codec::Raw8 => {
             if data.len() != 64 {
                 return false;

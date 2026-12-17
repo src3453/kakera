@@ -6,7 +6,7 @@ fn usage() -> ! {
     eprintln!(
         "usage:
   kakera tx  <image> <out.wav> --call CALL [--preset ssb|fm|cable] [--quality 1-100]
-             [--codec dct16|raw8] [--order raster|interleaved|center|random] [--only 1,5-9]
+             [--codec dct16|raw8|analog] [--order raster|interleaved|center|random] [--only 1,5-9]
              [--session N] [--comment TEXT] [--voice] [--no-overlay] [--avoid-lanes 3,5]
   kakera rx  <in.wav> <out.png> [--preset ..]        decode, list missing tiles
   kakera nak <out.wav> --call MYCALL --to THEIRCALL --session N --missing 3,10-20 [--bad-lanes 3] [--preset ..]

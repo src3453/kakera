@@ -9,6 +9,7 @@
 
   const cols = $derived(Math.max(1, Math.ceil(width / tileSize)));
   const rows = $derived(Math.max(1, Math.ceil(tiles / cols)));
+  const CELL = 8; // 1 タイルの表示サイズ (px)
   let canvas = $state<HTMLCanvasElement>();
 
   $effect(() => {
@@ -31,23 +32,27 @@
   });
 </script>
 
-<canvas
-  bind:this={canvas}
-  style:aspect-ratio="{cols} / {rows}"
-  role="img"
-  aria-label="{tiles - missing.length}/{tiles}"
-></canvas>
+<div class="wrap">
+  <canvas
+    bind:this={canvas}
+    style:width="min(100%, {cols * CELL}px)"
+    style:aspect-ratio="{cols} / {rows}"
+    role="img"
+    aria-label="{tiles - missing.length}/{tiles}"
+  ></canvas>
+</div>
 
 <style>
+  .wrap {
+    display: flex;
+    justify-content: flex-end;
+  }
   canvas {
     display: block;
-    width: 100%;
-    max-height: 56px;
-    min-height: 10px;
-    object-fit: fill;
+    height: auto;
     image-rendering: pixelated;
     background: var(--line);
     border: 1px solid var(--line);
-    border-radius: 3px;
+    border-radius: 2px;
   }
 </style>

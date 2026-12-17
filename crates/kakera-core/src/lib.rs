@@ -1,6 +1,7 @@
 //! kakera — open digital SSTV: tile fragments sent over parallel narrow FSK lanes.
 //! No encryption anywhere; the format is fully specified in docs/PROTOCOL.md.
 
+pub mod analog;
 pub mod codec;
 pub mod config;
 pub mod frame;
@@ -68,13 +69,20 @@ pub fn prepare_image(src: &RgbImage, callsign: &str, comment: &str, icfg: &Image
     if img.width() > 0xFFFF || img.height() > 0xFFFF || tx * ty > 0xFFFE {
         return Err("image too large".into());
     }
-    let order = order::tile_order(&icfg.order, tx, ty);
+    let analog = c == Codec::Analog;
+    // analogue scans are always sent in raster order (the receiver derives positions from the sequence)
+    let order = if analog { (0..tx * ty).collect() } else { order::tile_order(&icfg.order, tx, ty) };
     let cap = frame::tile_capacity(mcfg.frame_data).min(255);
     let tiles: Vec<(u16, Vec<u8>)> =
         order.iter().map(|&i| (i as u16, codec::encode_tile(&img, c, i, icfg.quality, cap))).collect();
     let mut preview = RgbImage::from_pixel(img.width(), img.height(), image::Rgb([64, 64, 64]));
-    for (id, d) in &tiles {
-        codec::decode_tile(d, c, *id as u32, &mut preview);
+    if analog {
+        let data: Vec<Vec<u8>> = tiles.iter().map(|(_, d)| d.clone()).collect();
+        preview = analog::preview(&img, &data);
+    } else {
+        for (id, d) in &tiles {
+            codec::decode_tile(d, c, *id as u32, &mut preview);
+        }
     }
     let header = Header {
         callsign: callsign.into(),
@@ -90,6 +98,23 @@ pub fn prepare_image(src: &RgbImage, callsign: &str, comment: &str, icfg: &Image
 
 /// Modulate prepared tiles. `avoid_lanes`: bit mask of lanes to leave empty.
 pub fn modulate_prepared(p: &Prepared, session: u16, mcfg: &ModemConfig, avoid_lanes: u64) -> (Vec<f32>, TxInfo) {
+    if p.header.codec == Codec::Analog {
+        // header slot (digital, every lane) followed by the analogue unit slots
+        let mut header = p.header.clone();
+        header.burst_frames = 1;
+        let lanes = layout(mcfg, session, header, vec![], 0);
+        let data: Vec<Vec<u8>> = p.tiles.iter().map(|(_, d)| d.clone()).collect();
+        let units = analog::build_units(&data);
+        let audio = modem::modulate_ext(mcfg, &lanes, Some(&units));
+        let info = TxInfo {
+            tiles: p.tiles.len(),
+            slots: 1 + analog::slot_count(p.tiles.len(), mcfg.lanes),
+            seconds: audio.len() as f32 / mcfg.sample_rate as f32,
+            net_bps: analog_bps(mcfg),
+            band_hz: mcfg.occupied_band(),
+        };
+        return (audio, info);
+    }
     let frames: Vec<Frame> = frame::pack_tiles(&p.tiles, mcfg.frame_data)
         .into_iter()
         .map(|t| Frame { session, body: Body::Tiles(t) })
@@ -106,8 +131,17 @@ pub fn modulate_prepared(p: &Prepared, session: u16, mcfg: &ModemConfig, avoid_l
     (audio, info)
 }
 
+/// Analogue payload rate: pixels (8 bit scan samples) per second over all lanes.
+pub fn analog_bps(mcfg: &ModemConfig) -> f32 {
+    8.0 * mcfg.baud as f32 * mcfg.lanes as f32 * analog::UNIT_PIXELS as f32 / analog::UNIT_TOTAL as f32
+}
+
 /// Airtime estimate without synthesising audio.
 pub fn estimate_seconds(p: &Prepared, mcfg: &ModemConfig, avoid_lanes: u64) -> f32 {
+    if p.header.codec == Codec::Analog {
+        let syms = mcfg.preamble_symbols + 48 + mcfg.frame_symbols() + analog::symbols(p.tiles.len(), mcfg.lanes);
+        return syms as f32 / mcfg.baud as f32;
+    }
     let frames = frame::pack_tiles(&p.tiles, mcfg.frame_data).len();
     let usable = (0..mcfg.lanes).filter(|l| avoid_lanes >> l & 1 == 0).count().max(1);
     let slots = 1 + frames.div_ceil(usable);
@@ -161,6 +195,7 @@ pub struct Assembler {
     pub frames_lost: usize,
     /// (ok, lost) per lane for the most recent burst
     pub lane_stats: Vec<(u32, u32)>,
+    planes: Option<analog::Planes>,
 }
 
 impl Assembler {
@@ -186,6 +221,7 @@ impl Assembler {
                             if !same_image {
                                 self.image = Some(RgbImage::from_pixel(h.width as u32, h.height as u32, image::Rgb([64, 64, 64])));
                                 self.received.clear();
+                                self.planes = (h.codec == Codec::Analog).then(|| analog::Planes::new(h.width as u32, h.height as u32));
                             }
                             self.session = Some(frame.session);
                             self.header = Some(h.clone());
@@ -204,6 +240,14 @@ impl Assembler {
                     }
                     Body::Nak(n) => self.naks.push(n.clone()),
                     Body::Fill => {}
+                }
+            }
+            modem::RxEvent::Analog { lane, unit, data, .. } => {
+                self.lane(*lane).0 += 1;
+                if let (Some(p), Some(img)) = (&mut self.planes, &mut self.image) {
+                    if let Some(t) = p.put_unit(*unit, data, img) {
+                        self.received.insert(t as u16);
+                    }
                 }
             }
             modem::RxEvent::FrameLost { lane, .. } => {
@@ -232,6 +276,7 @@ pub fn codec_from_name(s: &str) -> Option<Codec> {
     match s {
         "dct16" => Some(Codec::Dct16),
         "raw8" => Some(Codec::Raw8),
+        "analog" => Some(Codec::Analog),
         _ => None,
     }
 }

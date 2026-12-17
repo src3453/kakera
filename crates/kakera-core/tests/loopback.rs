@@ -77,3 +77,61 @@ fn nak_roundtrip() {
     assert_eq!(got, missing);
     assert!(asm.naks.iter().all(|n| n.bad_lanes == 0b1000 && n.from == "JA2YYY"));
 }
+
+fn analog_cfg() -> ImageConfig {
+    ImageConfig { codec: kakera_core::TileCodec::Analog, ..ImageConfig::default() }
+}
+
+/// Mean absolute error between what a perfect receiver shows and what was decoded.
+fn mae(a: &image::RgbImage, b: &image::RgbImage) -> f32 {
+    let s: u64 = a.as_raw().iter().zip(b.as_raw()).map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64).sum();
+    s as f32 / a.as_raw().len() as f32
+}
+
+#[test]
+fn analog_loopback_all_presets() {
+    let img = image::open(concat!(env!("CARGO_MANIFEST_DIR"), "/test/card.png")).map(|i| i.to_rgb8()).unwrap_or_else(|_| card());
+    for name in ["ssb", "fm", "cable"] {
+        let cfg = ModemConfig::preset(name).unwrap();
+        let p = kakera_core::prepare_image(&img, "JA1ZZZ", "t", &analog_cfg(), &cfg).unwrap();
+        let (mut a, _) = kakera_core::modulate_prepared(&p, 7, &cfg, 0);
+        noise(&mut a, 0.14 / cfg.lanes as f32);
+        let mut asm = Assembler::default();
+        for e in modem::demodulate(&cfg, &a) {
+            asm.feed(&e);
+        }
+        assert_eq!(asm.missing(), Vec::<u16>::new(), "preset {name}");
+        let err = mae(&p.preview, asm.image.as_ref().unwrap());
+        eprintln!("{name}: mae {err:.2}");
+        assert!(err < 6.0, "preset {name}: mae {err}");
+    }
+}
+
+#[test]
+fn analog_streaming_with_clock_error() {
+    let cfg = ModemConfig::preset_fm();
+    let p = kakera_core::prepare_image(&card(), "JA1ZZZ", "", &analog_cfg(), &cfg).unwrap();
+    let (a, _) = kakera_core::modulate_prepared(&p, 1, &cfg, 0);
+    let mut sig = vec![0f32; 30000];
+    sig.extend(&a);
+    sig.extend(vec![0f32; 48000 * 6]); // the receiver re-polls every few seconds of new audio
+    // sound card at 44.1 kHz that is 300 ppm fast
+    let at = kakera_core::station_id::resample(&sig, 48000, 44100);
+    let mut rs = StreamResampler::new(44113, 48000);
+    let mut rx = StreamRx::new(cfg);
+    let mut asm = Assembler::default();
+    for chunk in at.chunks(4410) {
+        rx.push(&rs.process(chunk));
+        let ev = rx.poll();
+        if std::env::var("KAKERA_DEBUG").is_ok() {
+            eprintln!("POLL buffered {:.1}s events {}", rx.buffered_seconds(), ev.len());
+        }
+        for e in ev {
+            asm.feed(&e);
+        }
+    }
+    assert_eq!(asm.missing(), Vec::<u16>::new());
+    let err = mae(&p.preview, asm.image.as_ref().unwrap());
+    eprintln!("stream mae {err:.2}");
+    assert!(err < 8.0, "mae {err}");
+}
