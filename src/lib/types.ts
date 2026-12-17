@@ -1,0 +1,91 @@
+export type Codec = "Dct16" | "Raw8";
+export type Order = "Raster" | "Interleaved" | "CenterOut" | { Random: { seed: number } } | { List: number[] };
+export type ModemConfig = {
+  sample_rate: number;
+  baud: number;
+  first_center: number;
+  lane_spacing: number;
+  lanes: number;
+  shift: number;
+  frame_data: number;
+  frame_parity: number;
+  preamble_symbols: number;
+  max_freq_offset: number;
+};
+export type PttMode = "vox" | "rts" | "dtr";
+export type Settings = {
+  callsign: string;
+  comment: string;
+  preset: string;
+  modem: ModemConfig;
+  image: { codec: Codec; quality: number; order: Order; overlay_callsign: boolean };
+  max_width: number;
+  max_height: number;
+  input_device: string | null;
+  output_device: string | null;
+  tx_gain: number;
+  ptt: { mode: PttMode; port: string; lead_ms: number };
+  voice_before: boolean;
+  voice_after: boolean;
+  voice_text: string;
+};
+export type PresetInfo = { id: string; modem: ModemConfig; net_bps: number; band: [number, number] };
+export type DeviceInfo = { id: string; name: string; default: boolean };
+export type DeviceList = { inputs: DeviceInfo[]; outputs: DeviceInfo[] };
+export type TxPreview = {
+  width: number;
+  height: number;
+  tiles: number;
+  bytes: number;
+  seconds: number;
+  net_bps: number;
+  band_lo: number;
+  band_hi: number;
+  lanes: number;
+  preview_rev: number;
+  session: number;
+};
+export type NakInfo = { from: string; session: number; tiles: number[]; ranges: string; bad_lanes: number[] };
+export type TxStatus = {
+  transmitting: boolean;
+  phase: string;
+  progress: number;
+  seconds_total: number;
+  session: number;
+  error: string | null;
+  incoming_nak: NakInfo | null;
+  source_name: string;
+};
+export type LogEntry = { id: number; t: number; kind: "rx" | "tx" | "info" | "error"; text: string };
+export type RxStatus = {
+  running: boolean;
+  device: string | null;
+  receiving: boolean;
+  level_db: number;
+  snr_db: number | null;
+  offset_hz: number | null;
+  callsign: string | null;
+  comment: string | null;
+  width: number;
+  height: number;
+  session: number | null;
+  tiles: number;
+  tile_size: number;
+  received: number;
+  missing: number[];
+  missing_ranges: string;
+  bad_lanes: number[];
+  frames_ok: number;
+  frames_lost: number;
+  image_rev: number;
+  spectrum_top: number;
+  band_lo: number;
+  band_hi: number;
+  log: LogEntry[];
+};
+
+export function fmtTime(s: number): string {
+  const m = Math.floor(s / 60);
+  const r = Math.round(s % 60);
+  return m > 0 ? `${m}:${String(r).padStart(2, "0")}` : `${r} s`;
+}

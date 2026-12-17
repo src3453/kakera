@@ -1,0 +1,79 @@
+use kakera_core::{config::*, modem, stream::*, Assembler};
+
+fn card() -> image::RgbImage {
+    image::RgbImage::from_fn(96, 64, |x, y| image::Rgb([(x * 2) as u8, (y * 3) as u8, ((x + y) % 256) as u8]))
+}
+
+fn noise(x: &mut [f32], sd: f32) {
+    let mut s: u64 = 12345;
+    for v in x.iter_mut() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let u1 = ((s >> 11) as f32 / (1u64 << 53) as f32).max(1e-9);
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let u2 = (s >> 11) as f32 / (1u64 << 53) as f32;
+        *v += sd * (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos();
+    }
+}
+
+#[test]
+fn offline_loopback_all_presets() {
+    for name in ["ssb", "fm", "cable"] {
+        let cfg = ModemConfig::preset(name).unwrap();
+        let (mut a, _) =
+            kakera_core::transmit_image(&card(), "JA1ZZZ", "t", 7, &ImageConfig::default(), &cfg, 0).unwrap();
+        noise(&mut a, 0.02);
+        let mut asm = Assembler::default();
+        for e in modem::demodulate(&cfg, &a) {
+            asm.feed(&e);
+        }
+        assert_eq!(asm.missing(), Vec::<u16>::new(), "preset {name}");
+        assert_eq!(asm.header.unwrap().callsign, "JA1ZZZ");
+    }
+}
+
+#[test]
+fn streaming_matches_offline_and_resamples() {
+    let cfg = ModemConfig::preset_fm();
+    let (a, _) = kakera_core::transmit_image(&card(), "JA1ZZZ", "", 1, &ImageConfig::default(), &cfg, 0).unwrap();
+    // pretend the sound card runs at 44.1 kHz, with silence around the burst
+    let mut sig = vec![0f32; 30000];
+    sig.extend(&a);
+    sig.extend(vec![0f32; 30000]);
+    let at44 = kakera_core::station_id::resample(&sig, 48000, 44100);
+    let mut rs = StreamResampler::new(44100, 48000);
+    let mut rx = StreamRx::new(cfg);
+    let mut asm = Assembler::default();
+    let mut ends = 0;
+    for chunk in at44.chunks(4410) {
+        rx.push(&rs.process(chunk));
+        for e in rx.poll() {
+            if matches!(e, modem::RxEvent::BurstEnd { .. }) {
+                ends += 1;
+            }
+            asm.feed(&e);
+        }
+    }
+    assert_eq!(asm.missing(), Vec::<u16>::new());
+    assert_eq!(ends, 1);
+    assert!(rx.buffered_seconds() < 10.0);
+}
+
+#[test]
+fn nak_roundtrip() {
+    let cfg = ModemConfig::preset_ssb();
+    let missing: Vec<u16> = (0..400).step_by(3).collect(); // 134 ranges: needs several frames
+    let a = kakera_core::transmit_nak("JA2YYY", "JA1ZZZ", 3, missing.clone(), 0b1000, &cfg);
+    let mut asm = Assembler::default();
+    for e in modem::demodulate(&cfg, &a) {
+        asm.feed(&e);
+    }
+    let mut got: Vec<u16> = asm.naks.iter().flat_map(|n| n.ranges.iter().flat_map(|(s, c)| *s..s + c)).collect();
+    got.sort();
+    got.dedup();
+    assert_eq!(got, missing);
+    assert!(asm.naks.iter().all(|n| n.bad_lanes == 0b1000 && n.from == "JA2YYY"));
+}
