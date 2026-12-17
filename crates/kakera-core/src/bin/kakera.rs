@@ -5,7 +5,7 @@ use std::collections::HashMap;
 fn usage() -> ! {
     eprintln!(
         "usage:
-  kakera tx  <image> <out.wav> --call CALL [--preset ssb|fm|cable] [--quality 1-100]
+  kakera tx  <image> <out.wav> --call CALL [--preset ssb|fm|cable|ssb-fsk4|ssb-bpsk|ssb-qpsk] [--mod fsk2|fsk4|bpsk|qpsk] [--quality 1-100]
              [--codec dct16|raw8|analog] [--order raster|interleaved|center|random] [--only 1,5-9]
              [--session N] [--comment TEXT] [--voice] [--no-overlay] [--avoid-lanes 3,5]
   kakera rx  <in.wav> <out.png> [--preset ..]        decode, list missing tiles
@@ -106,12 +106,23 @@ fn tts(text: &str, fs: u32) -> Option<Vec<f32>> {
 
 fn modem_cfg(opt: &HashMap<String, String>) -> ModemConfig {
     let name = opt.get("preset").map(|s| s.as_str()).unwrap_or("ssb");
-    if let Some(c) = ModemConfig::preset(name) {
-        return c;
+    let mut cfg = match ModemConfig::preset(name) {
+        Some(c) => c,
+        None => {
+            // or a JSON file with a full ModemConfig
+            let s = std::fs::read_to_string(name).unwrap_or_else(|_| usage());
+            serde_json::from_str(&s).expect("bad modem config json")
+        }
+    };
+    // --mod keeps the preset's lane layout; the layout must still fit the new modulation
+    if let Some(m) = opt.get("mod") {
+        cfg.modulation = kakera_core::config::Modulation::from_name(m).unwrap_or_else(|| usage());
+        if let Err(e) = cfg.validate() {
+            eprintln!("--mod {m} does not fit this layout: {e}");
+            std::process::exit(2);
+        }
     }
-    // or a JSON file with a full ModemConfig
-    let s = std::fs::read_to_string(name).unwrap_or_else(|_| usage());
-    serde_json::from_str(&s).expect("bad modem config json")
+    cfg
 }
 
 fn main() {

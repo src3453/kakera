@@ -1,23 +1,38 @@
-//! Physical layer: N parallel binary CPFSK lanes sharing one symbol clock.
+//! Physical layer: N parallel lanes sharing one symbol clock. Each lane is 2FSK, 4FSK
+//! (tone energy decision) or differential BPSK / QPSK (see `config::Modulation`).
 //!
 //! ```text
-//! burst = PREAMBLE(mark tone, P symbols) | 0101.. (16) | BURST_SYNC (32) | frame slot 0 | slot 1 | ...
-//! slot  = FRAME_SYNC (16) | whitened RS codeword (8*(k+p) bits)       -- on every lane at once
+//! burst = PREAMBLE(mark tone / carrier, P symbols) | 0101.. (16 bits) | BURST_SYNC (32 bits) | slot 0 | slot 1 | ...
+//! slot  = FRAME_SYNC (16 bits) | whitened RS codeword (8*(k+p) bits)       -- on every lane at once
 //! ```
+//! Bits are packed MSB first into symbols (1 or 2 bits each).
 //! Receiver: FFT preamble detection -> fine AFC (tuning error, SSB) ->
 //! symbol timing from the sync pattern -> per-slot timing re-sync
-//! (sound-card clock drift) -> non-coherent tone energy decision -> RS -> CRC.
+//! (sound-card clock drift) -> non-coherent decision (tone energy / phase
+//! difference of successive symbols) -> RS -> CRC.
 
 use crate::analog;
-use crate::config::ModemConfig;
+use crate::config::{Modulation, ModemConfig};
 use crate::frame::{self, Frame, BURST_SYNC, FRAME_SYNC, SYNC_BITS};
 use rustfft::{num_complex::Complex, FftPlanner};
 use std::f32::consts::TAU;
 
 const ALT_BITS: usize = 16;
+/// Gray code: symbol value -> FSK4 tone index (0 = lowest).
+const GRAY4: [u8; 4] = [0, 1, 3, 2];
+/// Differential phase step (in 45 degree units) per symbol value.
+/// BPSK: bit 1 = no change, bit 0 = 180 deg. QPSK: bit1 = sign of Re, bit0 = sign of Im
+/// of the phase step, steps at +-45 and +-135 deg (Gray coded).
+const QPSK_STEP: [u8; 4] = [5, 3, 7, 1];
 
-fn preamble_tail_bits() -> Vec<u8> {
-    let mut v: Vec<u8> = (0..ALT_BITS).map(|i| (i % 2) as u8).collect();
+/// Alternating 0/1 symbols (so 0101.. for 1 bit/symbol), then the burst sync.
+fn preamble_tail_bits(bps: usize) -> Vec<u8> {
+    let top = (1u8 << bps) - 1;
+    let mut v: Vec<u8> = Vec::new();
+    for i in 0..ALT_BITS / bps {
+        let sym = if i % 2 == 1 { top } else { 0 };
+        v.extend((0..bps).rev().map(|j| (sym >> j) & 1));
+    }
     v.extend((0..32).rev().map(|i| ((BURST_SYNC >> i) & 1) as u8));
     v
 }
@@ -35,17 +50,31 @@ pub fn modulate_ext(cfg: &ModemConfig, lanes: &[Vec<Frame>], analog: Option<&[an
     assert_eq!(lanes.len(), cfg.lanes);
     let sps = cfg.samples_per_symbol();
     let fs = cfg.sample_rate as f32;
-    let tail = preamble_tail_bits();
+    let md = cfg.modulation;
+    let bps = md.bits_per_symbol();
+    let psk = md.is_psk();
+    let tail = preamble_tail_bits(bps);
+    // Per symbol a "code": FSK = tone index, PSK = phase step in 45 degree units.
+    let encode = |sym: u8| -> u8 {
+        match md {
+            Modulation::Fsk2 => sym,
+            Modulation::Fsk4 => GRAY4[sym as usize],
+            Modulation::Bpsk => if sym == 1 { 0 } else { 4 },
+            Modulation::Qpsk => QPSK_STEP[sym as usize],
+        }
+    };
+    let preamble_code = if psk { 0 } else { (md.tones() - 1) as u8 };
     let lane_bits: Vec<Vec<u8>> = lanes
         .iter()
         .map(|frames| {
-            let mut b = vec![1u8; cfg.preamble_symbols];
-            b.extend(&tail);
+            let mut bits = tail.clone();
             for f in frames {
-                b.extend(frame_sync_bits());
+                bits.extend(frame_sync_bits());
                 let cw = frame::rs_encode(&f.to_payload(cfg.frame_data), cfg.frame_parity);
-                b.extend(frame::bytes_to_bits(&cw));
+                bits.extend(frame::bytes_to_bits(&cw));
             }
+            let mut b = vec![preamble_code; cfg.preamble_symbols];
+            b.extend(bits.chunks(bps).map(|c| encode(c.iter().fold(0u8, |a, &x| (a << 1) | x))));
             b
         })
         .collect();
@@ -56,17 +85,46 @@ pub fn modulate_ext(cfg: &ModemConfig, lanes: &[Vec<Frame>], analog: Option<&[an
     for (lane, bits) in lane_bits.iter().enumerate() {
         // Spread start phases to lower the crest factor of the summed lanes.
         let mut ph = (lane * lane) as f32 * 0.7;
-        let mut put = |f: f32, i: usize| {
-            out[i] += ph.sin();
+        let mut th_end = 0f32; // PSK phase after the last digital symbol
+        // `a`: amplitude, `th`: extra phase (PSK symbol phase)
+        let mut put = |f: f32, i: usize, a: f32, th: f32| {
+            out[i] += a * (ph + th).sin();
             ph += TAU * f / fs;
             if ph > TAU {
                 ph -= TAU;
             }
         };
-        for (s, &bit) in bits.iter().enumerate() {
-            let f = if bit == 1 { cfg.mark(lane) } else { cfg.space(lane) };
-            for n in 0..sps {
-                put(f, s * sps + n);
+        if psk {
+            // The phase only changes where the amplitude passes through zero: a raised-cosine
+            // dip over `edge` samples on both sides of every phase step keeps the spectrum
+            // inside the lane. No dip (pure carrier) when the phase does not change.
+            let edge = (sps / 8).max(1);
+            let fc = cfg.center(lane);
+            let mut units = 0u32;
+            for (s, &code) in bits.iter().enumerate() {
+                units = (units + code as u32) % 8;
+                let th = units as f32 * std::f32::consts::FRAC_PI_4;
+                let rise = code != 0;
+                let fall = bits.get(s + 1).is_some_and(|&c| c != 0);
+                for n in 0..sps {
+                    let mut a = 1.0;
+                    if rise && n < edge {
+                        a *= 0.5 - 0.5 * (std::f32::consts::PI * n as f32 / edge as f32).cos();
+                    }
+                    if fall && n >= sps - edge {
+                        a *= 0.5 - 0.5 * (std::f32::consts::PI * (sps - n) as f32 / edge as f32).cos();
+                    }
+                    put(fc, s * sps + n, a, th);
+                }
+            }
+            // keep the final symbol phase so the analogue part continues without a jump
+            th_end = units as f32 * std::f32::consts::FRAC_PI_4;
+        } else {
+            for (s, &idx) in bits.iter().enumerate() {
+                let f = cfg.tone(lane, idx as usize);
+                for n in 0..sps {
+                    put(f, s * sps + n, 1.0, 0.0);
+                }
             }
         }
         if let Some(units) = analog {
@@ -85,7 +143,7 @@ pub fn modulate_ext(cfg: &ModemConfig, lanes: &[Vec<Frame>], analog: Option<&[an
                 // window of m samples centred on i (padded index = i + m)
                 let lo = i + m - m / 2;
                 let f = ((csum[lo + m] - csum[lo]) / m as f64) as f32;
-                put(f, nd + i);
+                put(f, nd + i, 1.0, th_end);
             }
         }
     }
@@ -100,6 +158,24 @@ pub fn modulate_ext(cfg: &ModemConfig, lanes: &[Vec<Frame>], analog: Option<&[an
     let peak = out.iter().fold(0f32, |a, &x| a.max(x.abs())).max(1e-9);
     out.iter_mut().for_each(|x| *x *= 0.9 / peak);
     out
+}
+
+/// Complex correlation of `x` (starting at absolute sample `p`) with exp(-j*2*pi*f*t),
+/// t = absolute sample index, so values from different windows share one phase reference.
+fn tone_iq(x: &[f32], f: f32, fs: f32, p: usize) -> (f32, f32) {
+    let w = TAU as f64 * f as f64 / fs as f64;
+    let c = (2.0 * w.cos()) as f32;
+    let (mut s1, mut s2) = (0f32, 0f32);
+    for &v in x {
+        let s = v + c * s1 - s2;
+        s2 = s1;
+        s1 = s;
+    }
+    // Goertzel end state -> sum x[n] e^{+jw(N-n)}; rotate to sum x[n] e^{-jw(p+n)}
+    let (yr, yi) = ((w.cos() as f32) * s1 - s2, (w.sin() as f32) * s1);
+    let ph = -(w * (x.len() + p) as f64) % std::f64::consts::TAU;
+    let (cr, ci) = (ph.cos() as f32, ph.sin() as f32);
+    (yr * cr - yi * ci, yr * ci + yi * cr)
 }
 
 /// Single-bin DFT energy (Goertzel) of `x` at frequency `f`.
@@ -132,26 +208,73 @@ pub struct Demod<'a> {
     off: f32,
     sps: usize,
     fs: f32,
+    bps: usize,
 }
 
 impl<'a> Demod<'a> {
-    /// Soft symbol in [-1, 1] (+ = mark) for `lane` starting at sample `p`.
-    fn soft(&self, lane: usize, p: usize) -> f32 {
-        self.soft_g(lane, p, 0)
+    /// Soft bits in [-1, 1] (+ = 1) of the symbol of `lane` starting at sample `p`, MSB first.
+    /// `prev`: start of the preceding symbol (PSK decides on the phase step between the two;
+    /// negative = not available). Only the first `bps` entries are meaningful.
+    fn soft(&self, lane: usize, p: usize, prev: isize) -> [f32; 2] {
+        let cfg = self.cfg;
+        let Some(w) = self.x.get(p..p + self.sps) else { return [0.0; 2] };
+        match cfg.modulation {
+            Modulation::Fsk2 | Modulation::Fsk4 => {
+                let n = cfg.modulation.tones();
+                let mut e = [0f32; 4];
+                for (i, v) in e.iter_mut().enumerate().take(n) {
+                    *v = tone_energy(w, cfg.tone(lane, i) + self.off, self.fs);
+                }
+                let tot = e.iter().sum::<f32>() + 1e-12;
+                if n == 2 {
+                    [(e[1] - e[0]) / tot, 0.0]
+                } else {
+                    // Gray: bit1 = tone in {2,3}, bit0 = tone in {1,2}
+                    [(e[2] + e[3] - e[0] - e[1]) / tot, (e[1] + e[2] - e[0] - e[3]) / tot]
+                }
+            }
+            _ => {
+                if prev < 0 {
+                    return [0.0; 2];
+                }
+                let Some(wp) = self.x.get(prev as usize..prev as usize + self.sps) else { return [0.0; 2] };
+                let f = cfg.center(lane) + self.off;
+                let (ar, ai) = tone_iq(w, f, self.fs, p);
+                let (br, bi) = tone_iq(wp, f, self.fs, prev as usize);
+                // phase step = z_k * conj(z_prev)
+                let (re, im) = (ar * br + ai * bi, ai * br - ar * bi);
+                let mag = (re * re + im * im).sqrt() + 1e-12;
+                if cfg.modulation == Modulation::Bpsk {
+                    [(re / mag).clamp(-1.0, 1.0), 0.0]
+                } else {
+                    let k = std::f32::consts::SQRT_2;
+                    [(k * re / mag).clamp(-1.0, 1.0), (k * im / mag).clamp(-1.0, 1.0)]
+                }
+            }
+        }
     }
-    /// `guard` samples are skipped at both ends of the symbol.
-    fn soft_g(&self, lane: usize, p: usize, guard: usize) -> f32 {
-        let Some(w) = self.x.get(p + guard..p + self.sps - guard) else { return 0.0 };
-        let m = tone_energy(w, self.cfg.mark(lane) + self.off, self.fs);
-        let s = tone_energy(w, self.cfg.space(lane) + self.off, self.fs);
-        (m - s) / (m + s + 1e-12)
+    /// How cleanly a window starting at `p` holds a single symbol (peaks when aligned):
+    /// FSK: tone contrast; PSK: share of the window energy that is coherent at the carrier.
+    fn clarity(&self, lane: usize, p: usize) -> f32 {
+        let cfg = self.cfg;
+        if !cfg.modulation.is_psk() {
+            let s = self.soft(lane, p, -1);
+            return s[..self.bps].iter().map(|v| v.abs()).sum::<f32>() / self.bps as f32;
+        }
+        let Some(w) = self.x.get(p..p + self.sps) else { return 0.0 };
+        let (zr, zi) = tone_iq(w, cfg.center(lane) + self.off, self.fs, p);
+        let e: f32 = w.iter().map(|v| v * v).sum();
+        (zr * zr + zi * zi) / (0.5 * self.sps as f32 * e + 1e-12)
     }
     fn corr(&self, bits: &[u8], p: usize) -> f32 {
         let mut acc = 0.0;
         for lane in 0..self.cfg.lanes {
-            for (i, &b) in bits.iter().enumerate() {
-                let v = self.soft_g(lane, p + i * self.sps, 0);
-                acc += if b == 1 { v } else { -v };
+            for (i, sym) in bits.chunks(self.bps).enumerate() {
+                let q = p + i * self.sps;
+                let v = self.soft(lane, q, q as isize - self.sps as isize);
+                for (j, &b) in sym.iter().enumerate() {
+                    acc += if b == 1 { v[j] } else { -v[j] };
+                }
             }
         }
         acc / (bits.len() * self.cfg.lanes) as f32
@@ -171,7 +294,7 @@ impl<'a> Demod<'a> {
                         continue;
                     }
                     for lane in 0..self.cfg.lanes {
-                        acc += self.soft_g(lane, pos.round() as usize, 0).abs();
+                        acc += self.clarity(lane, pos.round() as usize);
                     }
                 }
                 acc
@@ -317,9 +440,11 @@ pub fn demodulate(cfg: &ModemConfig, x: &[f32]) -> Vec<RxEvent> {
         // crude SNR: tone energy vs. energy at the (idle) space tones
         let noise: f32 = (0..cfg.lanes).map(|l| tone_energy(w, cfg.space(l) + off, fs)).sum::<f32>().max(1e-12);
         let snr_db = 10.0 * (best.1 / noise).log10();
-        let d = Demod { cfg, x, off, sps, fs };
+        let bps = cfg.bits_per_symbol();
+        let d = Demod { cfg, x, off, sps, fs, bps };
         // ---- symbol timing: the 0101+ASM tail starts somewhere after the detected tone
-        let tail = preamble_tail_bits();
+        let tail = preamble_tail_bits(bps);
+        let tail_syms = tail.len() / bps;
         let lo_s = last as isize - 4 * sps as isize;
         let hi_s = (first + (cfg.preamble_symbols + 12) * sps) as isize;
         let (c0, _) = d.best(&tail, lo_s, hi_s, sps / 4);
@@ -340,10 +465,10 @@ pub fn demodulate(cfg: &ModemConfig, x: &[f32]) -> Vec<RxEvent> {
         let fsync = frame_sync_bits();
         let mut scale = 1.0f64;
         let mut prev = t0 as f64;
-        let mut prev_syms = tail.len() as f64;
+        let mut prev_syms = tail_syms as f64;
         let mut slots_total: Option<usize> = None;
         let mut slot = 0;
-        let mut slot_pos = t0 + tail.len() * sps;
+        let mut slot_pos = t0 + tail_syms * sps;
         let mut complete = false;
         let mut analog_tiles: Option<usize> = None;
         loop {
@@ -371,6 +496,8 @@ pub fn demodulate(cfg: &ModemConfig, x: &[f32]) -> Vec<RxEvent> {
                 break; // carrier gone
             }
             let nbits = 8 * (cfg.frame_data + cfg.frame_parity);
+            let nsym = nbits / bps;
+            let sync_syms = (SYNC_BITS / bps) as f64;
             // Fine timing from the data itself: in each half of the slot find the
             // offset that maximises the tone contrast at symbol transitions. Two
             // estimates give both phase and slope (clock error) across the slot.
@@ -378,18 +505,22 @@ pub fn demodulate(cfg: &ModemConfig, x: &[f32]) -> Vec<RxEvent> {
             // The 16-bit sync is too short to place the slot precisely at low SNR:
             // start from the prediction and let the data-aided estimate correct it.
             let p = if c > 0.6 { p } else { predicted.round() as usize };
-            let base = p as f64 + SYNC_BITS as f64 * sym0;
-            let half = nbits / 2;
+            let base = p as f64 + sync_syms * sym0;
+            let half = nsym / 2;
             let (c1, c2) = (half as f64 / 2.0, half as f64 * 1.5);
             let d1 = d.fine_timing(base, sym0, 0..half);
-            let d2 = d.fine_timing(base, sym0, half..nbits);
+            let d2 = d.fine_timing(base, sym0, half..nsym);
             let slope = (d2 - d1) / (c2 - c1);
             let sym = sym0 + slope;
             let data0 = base + d1 - c1 * slope;
             scale = 0.5 * scale + 0.5 * (sym / sps as f64);
             for lane in 0..cfg.lanes {
-                let soft: Vec<f32> =
-                    (0..nbits).map(|i| d.soft(lane, (data0 + i as f64 * sym).round() as usize)).collect();
+                let mut soft: Vec<f32> = Vec::with_capacity(nbits);
+                for i in 0..nsym {
+                    let at = |k: isize| (data0 + k as f64 * sym).round() as isize;
+                    let s = d.soft(lane, at(i as isize).max(0) as usize, at(i as isize - 1));
+                    soft.extend_from_slice(&s[..bps]);
+                }
                 match frame::rs_decode_soft(&soft, cfg.frame_parity).and_then(|pl| Frame::from_payload(&pl)) {
                     Some(f) => {
                         if let frame::Body::Header(h) = &f.body {
@@ -403,7 +534,7 @@ pub fn demodulate(cfg: &ModemConfig, x: &[f32]) -> Vec<RxEvent> {
                     None => ev.push(RxEvent::FrameLost { slot, lane }),
                 }
             }
-            prev = data0 - SYNC_BITS as f64 * sym;
+            prev = data0 - sync_syms * sym;
             prev_syms = cfg.frame_symbols() as f64;
             slot_pos = (p as f64 + nominal_slot * scale) as usize;
             slot += 1;

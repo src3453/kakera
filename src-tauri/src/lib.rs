@@ -34,7 +34,7 @@ struct PresetInfo {
 
 #[tauri::command]
 fn presets() -> Vec<PresetInfo> {
-    ["ssb", "fm", "cable"]
+    ["ssb", "ssb-fsk4", "ssb-bpsk", "ssb-qpsk", "fm", "cable"]
         .into_iter()
         .map(|id| {
             let m = ModemConfig::preset(id).unwrap();

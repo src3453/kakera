@@ -11,7 +11,9 @@ export type ModemConfig = {
   frame_parity: number;
   preamble_symbols: number;
   max_freq_offset: number;
+  modulation: Modulation;
 };
+export type Modulation = "fsk2" | "fsk4" | "bpsk" | "qpsk";
 export type PttMode = "vox" | "rts" | "dtr";
 export type Settings = {
   callsign: string;

@@ -135,3 +135,81 @@ fn analog_streaming_with_clock_error() {
     eprintln!("stream mae {err:.2}");
     assert!(err < 8.0, "mae {err}");
 }
+
+fn run_rx(cfg: &ModemConfig, a: &[f32]) -> Assembler {
+    let mut asm = Assembler::default();
+    for e in modem::demodulate(cfg, a) {
+        asm.feed(&e);
+    }
+    asm
+}
+
+#[test]
+fn new_modulations_loopback() {
+    for name in ["ssb-fsk4", "ssb-bpsk", "ssb-qpsk"] {
+        let cfg = ModemConfig::preset(name).unwrap();
+        cfg.validate().unwrap();
+        let (mut a, _) =
+            kakera_core::transmit_image(&card(), "JA1ZZZ", "t", 7, &ImageConfig::default(), &cfg, 0).unwrap();
+        noise(&mut a, 0.02);
+        let asm = run_rx(&cfg, &a);
+        assert_eq!(asm.missing(), Vec::<u16>::new(), "preset {name}");
+        assert_eq!(asm.header.unwrap().callsign, "JA1ZZZ");
+    }
+}
+
+/// Tuning offset + sound-card clock error + noise, through the streaming receiver.
+#[test]
+fn new_modulations_offset_and_clock_error() {
+    let mut bad = Vec::new();
+    for name in ["ssb-fsk4", "ssb-bpsk", "ssb-qpsk"] {
+        let cfg = ModemConfig::preset(name).unwrap();
+        let (a, _) = kakera_core::transmit_image(&card(), "JA1ZZZ", "", 1, &ImageConfig::default(), &cfg, 0).unwrap();
+        // +37 Hz tuning error (analytic-signal frequency shift)
+        let shifted = shift_hz(&a, 37.0, 48000.0);
+        let mut sig = vec![0f32; 20000];
+        sig.extend(&shifted);
+        // the streaming receiver re-polls only after a few seconds of new audio
+        sig.extend(vec![0f32; 48000 * 6]);
+        noise(&mut sig, 0.03);
+        let at = kakera_core::station_id::resample(&sig, 48000, 44100);
+        let mut rs = StreamResampler::new(44113, 48000); // sound card 300 ppm fast
+        let mut rx = StreamRx::new(cfg.clone());
+        let mut asm = Assembler::default();
+        for chunk in at.chunks(4410) {
+            rx.push(&rs.process(chunk));
+            for e in rx.poll() {
+                asm.feed(&e);
+            }
+        }
+        eprintln!("{name}: missing {:?}", asm.missing());
+        if !asm.missing().is_empty() {
+            bad.push(name);
+        }
+    }
+    assert!(bad.is_empty(), "failed: {bad:?}");
+}
+
+/// Frequency-shift a real signal by `hz` (Hilbert via FFT).
+fn shift_hz(x: &[f32], hz: f32, fs: f32) -> Vec<f32> {
+    use rustfft::{num_complex::Complex, FftPlanner};
+    let n = x.len().next_power_of_two();
+    let mut b: Vec<Complex<f32>> = x.iter().map(|&v| Complex::new(v, 0.0)).collect();
+    b.resize(n, Complex::new(0.0, 0.0));
+    let mut p = FftPlanner::<f32>::new();
+    p.plan_fft_forward(n).process(&mut b);
+    for (i, v) in b.iter_mut().enumerate() {
+        if i == 0 || i == n / 2 {
+            continue;
+        }
+        *v = if i < n / 2 { *v * 2.0 } else { Complex::new(0.0, 0.0) };
+    }
+    p.plan_fft_inverse(n).process(&mut b);
+    (0..x.len())
+        .map(|i| {
+            let z = b[i] / n as f32;
+            let ph = std::f32::consts::TAU * hz * i as f32 / fs;
+            z.re * ph.cos() - z.im * ph.sin()
+        })
+        .collect()
+}

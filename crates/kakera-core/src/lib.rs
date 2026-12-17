@@ -139,13 +139,13 @@ pub fn analog_bps(mcfg: &ModemConfig) -> f32 {
 /// Airtime estimate without synthesising audio.
 pub fn estimate_seconds(p: &Prepared, mcfg: &ModemConfig, avoid_lanes: u64) -> f32 {
     if p.header.codec == Codec::Analog {
-        let syms = mcfg.preamble_symbols + 48 + mcfg.frame_symbols() + analog::symbols(p.tiles.len(), mcfg.lanes);
+        let syms = mcfg.preamble_symbols + mcfg.tail_symbols() + mcfg.frame_symbols() + analog::symbols(p.tiles.len(), mcfg.lanes);
         return syms as f32 / mcfg.baud as f32;
     }
     let frames = frame::pack_tiles(&p.tiles, mcfg.frame_data).len();
     let usable = (0..mcfg.lanes).filter(|l| avoid_lanes >> l & 1 == 0).count().max(1);
     let slots = 1 + frames.div_ceil(usable);
-    let syms = mcfg.preamble_symbols + 48 + slots * mcfg.frame_symbols();
+    let syms = mcfg.preamble_symbols + mcfg.tail_symbols() + slots * mcfg.frame_symbols();
     syms as f32 / mcfg.baud as f32
 }
 

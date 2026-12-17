@@ -30,7 +30,7 @@ function testPng(w: number, h: number, hole = false): Promise<ArrayBuffer> {
 }
 
 export function installDevMock() {
-  const modem = { sample_rate: 48000, baud: 100, first_center: 600, lane_spacing: 300, lanes: 7, shift: 100, frame_data: 128, frame_parity: 32, preamble_symbols: 48, max_freq_offset: 150 };
+  const modem = { sample_rate: 48000, baud: 100, first_center: 600, lane_spacing: 300, lanes: 7, shift: 100, frame_data: 128, frame_parity: 32, preamble_symbols: 48, max_freq_offset: 150, modulation: "fsk2" as const };
   let settings: Settings = {
     callsign: "JA1ZZZ",
     comment: "test",

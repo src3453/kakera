@@ -33,14 +33,14 @@
     { key: "first_center", label: ["set.firstCenter", "最初のレーン中心 (Hz)"] },
     { key: "lane_spacing", label: ["set.spacing", "レーン間隔 (Hz)"] },
     { key: "lanes", label: ["set.lanes", "レーン数"] },
-    { key: "shift", label: ["set.shift", "FSK シフト (Hz)"] },
+    { key: "shift", label: ["set.shift", "FSK トーン間隔 (Hz)"] },
     { key: "frame_data", label: ["set.frameData", "RS データ長 (バイト)"] },
     { key: "frame_parity", label: ["set.frameParity", "RS パリティ (バイト)"] },
     { key: "preamble_symbols", label: ["set.preamble", "プリアンブル (シンボル)"] },
     { key: "max_freq_offset", label: ["set.maxOffset", "AFC 範囲 (± Hz)"] },
   ];
 
-  async function editModem(key: keyof ModemConfig, value: number) {
+  async function editModem(key: keyof ModemConfig, value: number | string) {
     settings.modem = { ...settings.modem, [key]: value };
     settings.preset = "custom";
     try {
@@ -175,6 +175,15 @@
         <select value={settings.preset} onchange={(e) => applyPreset(e.currentTarget.value)}>
           {#each presets as p (p.id)}<option value={p.id}>{t(`preset.${p.id}`, p.id)}</option>{/each}
           <option value="custom">{t("preset.custom", "カスタム")}</option>
+        </select>
+      </label>
+      <label class="row">
+        <span>{t("set.modulation", "変調方式")}</span>
+        <select value={settings.modem.modulation ?? "fsk2"} onchange={(e) => editModem("modulation", e.currentTarget.value)}>
+          <option value="fsk2">2FSK</option>
+          <option value="fsk4">4FSK</option>
+          <option value="bpsk">BPSK (差動)</option>
+          <option value="qpsk">QPSK (差動)</option>
         </select>
       </label>
       <div class="grid">

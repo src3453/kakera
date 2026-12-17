@@ -155,7 +155,7 @@
             save();
           }}
         >
-          {#each presets as p (p.id)}<option value={p.id}>{t(`preset.${p.id}`, { ssb: "SSB (HF, 2.1 kHz)", fm: "FM (V/UHF, 2.4 kHz)", cable: "オーディオケーブル (17 kHz)" }[p.id] ?? p.id)}</option>{/each}
+          {#each presets as p (p.id)}<option value={p.id}>{t(`preset.${p.id}`, { ssb: "SSB (HF, 2.1 kHz)", "ssb-fsk4": "SSB 4FSK (HF, 2.5 kHz)", "ssb-bpsk": "SSB BPSK (HF, 2.1 kHz)", "ssb-qpsk": "SSB QPSK (HF, 2.1 kHz)", fm: "FM (V/UHF, 2.4 kHz)", cable: "オーディオケーブル (17 kHz)" }[p.id] ?? p.id)}</option>{/each}
           {#if settings.preset === "custom"}<option value="custom">{t("preset.custom", "カスタム")}</option>{/if}
         </select>
       </label>

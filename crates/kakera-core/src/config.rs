@@ -3,6 +3,58 @@
 
 use serde::{Deserialize, Serialize};
 
+/// How each lane carries its symbols.
+///
+/// * `Fsk2` / `Fsk4`: non-coherent FSK, 1 / 2 bits per symbol (tone spacing = `shift`).
+/// * `Bpsk` / `Qpsk`: differential PSK on the lane centre frequency, 1 / 2 bits per
+///   symbol. Differential, so no carrier phase recovery is needed.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Modulation {
+    #[default]
+    Fsk2,
+    Fsk4,
+    Bpsk,
+    Qpsk,
+}
+
+impl Modulation {
+    pub fn bits_per_symbol(self) -> usize {
+        match self {
+            Modulation::Fsk2 | Modulation::Bpsk => 1,
+            Modulation::Fsk4 | Modulation::Qpsk => 2,
+        }
+    }
+    pub fn is_psk(self) -> bool {
+        matches!(self, Modulation::Bpsk | Modulation::Qpsk)
+    }
+    /// Number of FSK tones per lane (1 for PSK: just the carrier).
+    pub fn tones(self) -> usize {
+        match self {
+            Modulation::Fsk2 => 2,
+            Modulation::Fsk4 => 4,
+            _ => 1,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Modulation::Fsk2 => "fsk2",
+            Modulation::Fsk4 => "fsk4",
+            Modulation::Bpsk => "bpsk",
+            Modulation::Qpsk => "qpsk",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "fsk2" | "fsk" | "2fsk" => Some(Modulation::Fsk2),
+            "fsk4" | "4fsk" => Some(Modulation::Fsk4),
+            "bpsk" => Some(Modulation::Bpsk),
+            "qpsk" => Some(Modulation::Qpsk),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ModemConfig {
     /// Audio sample rate (Hz).
@@ -15,7 +67,8 @@ pub struct ModemConfig {
     pub lane_spacing: f32,
     /// Number of parallel lanes (segments).
     pub lanes: usize,
-    /// FSK shift (mark - space), Hz. `baud` gives orthogonal non-coherent tones (MSK-like).
+    /// FSK tone spacing, Hz (also the analogue-mode deviation). `baud` gives orthogonal
+    /// non-coherent tones (MSK-like). Unused by the digital PSK modes.
     pub shift: f32,
     /// Reed-Solomon data bytes per frame (k). k + parity <= 255.
     pub frame_data: usize,
@@ -25,28 +78,55 @@ pub struct ModemConfig {
     pub preamble_symbols: usize,
     /// Max tuning error the receiver searches (Hz, +/-).
     pub max_freq_offset: f32,
+    /// Lane modulation. Old settings files without this field mean `Fsk2`.
+    #[serde(default)]
+    pub modulation: Modulation,
 }
 
 impl ModemConfig {
+    pub fn bits_per_symbol(&self) -> usize {
+        self.modulation.bits_per_symbol()
+    }
+    /// Frequency of FSK tone `idx` (0 = lowest) of `lane`.
+    pub fn tone(&self, lane: usize, idx: usize) -> f32 {
+        let n = self.modulation.tones() as f32;
+        self.center(lane) + (idx as f32 - (n - 1.0) / 2.0) * self.shift
+    }
     pub fn samples_per_symbol(&self) -> usize {
         (self.sample_rate / self.baud) as usize
     }
     pub fn center(&self, lane: usize) -> f32 {
         self.first_center + lane as f32 * self.lane_spacing
     }
+    /// The tone used for the preamble: the top FSK tone, or the PSK carrier.
     pub fn mark(&self, lane: usize) -> f32 {
-        self.center(lane) + self.shift / 2.0
+        match self.modulation {
+            Modulation::Bpsk | Modulation::Qpsk => self.center(lane),
+            m => self.tone(lane, m.tones() - 1),
+        }
     }
+    /// A frequency that is idle during the preamble (noise reference): the bottom FSK
+    /// tone, or for PSK the point half-way to the next lane.
     pub fn space(&self, lane: usize) -> f32 {
-        self.center(lane) - self.shift / 2.0
+        match self.modulation {
+            Modulation::Bpsk | Modulation::Qpsk => self.center(lane) + self.lane_spacing / 2.0,
+            _ => self.tone(lane, 0),
+        }
     }
-    /// Occupied audio band (approx., Carson-ish: shift + 2*baud per lane).
+    /// Occupied audio band (approx., Carson-ish: tone span + 2*baud per lane; PSK: +-baud).
     pub fn occupied_band(&self) -> (f32, f32) {
-        let half = self.shift / 2.0 + self.baud as f32;
+        let half = match self.modulation {
+            Modulation::Bpsk | Modulation::Qpsk => self.baud as f32,
+            m => self.shift * (m.tones() - 1) as f32 / 2.0 + self.baud as f32,
+        };
         (self.center(0) - half, self.center(self.lanes - 1) + half)
     }
+    /// Symbols of the 0101.. + burst-sync tail (48 bits) after the preamble.
+    pub fn tail_symbols(&self) -> usize {
+        48 / self.bits_per_symbol()
+    }
     pub fn frame_symbols(&self) -> usize {
-        crate::frame::SYNC_BITS + 8 * (self.frame_data + self.frame_parity)
+        (crate::frame::SYNC_BITS + 8 * (self.frame_data + self.frame_parity)) / self.bits_per_symbol()
     }
     /// Net payload bit rate (all lanes, after RS, before frame overhead headers).
     pub fn net_bps(&self) -> f32 {
@@ -73,6 +153,19 @@ impl ModemConfig {
         if self.lane_spacing < self.shift + self.baud as f32 {
             return Err("lane_spacing too small for shift + baud".into());
         }
+        match self.modulation {
+            Modulation::Bpsk | Modulation::Qpsk => {
+                if self.lane_spacing < 2.0 * self.baud as f32 {
+                    return Err("lane_spacing must be >= 2 * baud for PSK".into());
+                }
+            }
+            m => {
+                let span = self.shift * (m.tones() - 1) as f32;
+                if self.lane_spacing < span + self.baud as f32 {
+                    return Err("lane_spacing too small for tone span + baud".into());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -89,6 +182,7 @@ impl ModemConfig {
             frame_parity: 32,
             preamble_symbols: 48,
             max_freq_offset: 150.0,
+            modulation: Modulation::Fsk2,
         }
     }
     /// FM (V/UHF): uses up to ~3 kHz, faster symbols.
@@ -104,6 +198,7 @@ impl ModemConfig {
             frame_parity: 32,
             preamble_symbols: 64,
             max_freq_offset: 50.0,
+            modulation: Modulation::Fsk2,
         }
     }
     /// Direct audio cable: wide band, fast.
@@ -119,10 +214,26 @@ impl ModemConfig {
             frame_parity: 20,
             preamble_symbols: 64,
             max_freq_offset: 20.0,
+            modulation: Modulation::Fsk2,
         }
+    }
+    /// SSB with 4FSK: 2 bits/symbol, tones `shift` apart, so fewer (wider) lanes.
+    pub fn preset_ssb_fsk4() -> Self {
+        Self { lane_spacing: 400.0, lanes: 5, modulation: Modulation::Fsk4, ..Self::preset_ssb() }
+    }
+    /// SSB with differential BPSK: carriers 3 baud apart.
+    pub fn preset_ssb_bpsk() -> Self {
+        Self { modulation: Modulation::Bpsk, ..Self::preset_ssb() }
+    }
+    /// SSB with differential QPSK: carriers 3 baud apart.
+    pub fn preset_ssb_qpsk() -> Self {
+        Self { modulation: Modulation::Qpsk, ..Self::preset_ssb() }
     }
     pub fn preset(name: &str) -> Option<Self> {
         match name {
+            "ssb-fsk4" => Some(Self::preset_ssb_fsk4()),
+            "ssb-bpsk" => Some(Self::preset_ssb_bpsk()),
+            "ssb-qpsk" => Some(Self::preset_ssb_qpsk()),
             "ssb" => Some(Self::preset_ssb()),
             "fm" => Some(Self::preset_fm()),
             "cable" => Some(Self::preset_cable()),
