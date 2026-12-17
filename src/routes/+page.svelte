@@ -6,6 +6,8 @@
   import Settings from "#lib/Settings.svelte";
   import TileImage from "#lib/TileImage.svelte";
   import Waterfall from "#lib/Waterfall.svelte";
+  import Meter from "#lib/Meter.svelte";
+  import MiniMap from "#lib/MiniMap.svelte";
   import { fmtTime, type LogEntry, type Order, type PresetInfo, type RxStatus, type Settings as SettingsT, type TxPreview, type TxStatus } from "#lib/types.ts";
 
   let settings = $state<SettingsT | null>(null);
@@ -119,7 +121,7 @@
       } finally {
         busy = false;
       }
-    }, 300);
+    }, 100);
     return () => clearInterval(id);
   });
 
@@ -277,11 +279,32 @@
 
       <Waterfall modem={settings.modem} top={rx?.spectrum_top ?? 3000} running={!!rx?.running} offset={rx?.receiving ? (rx?.offset_hz ?? 0) : 0} />
 
-      <div class="meters muted num">
-        {#if rx?.running}<span>{t("rx.level", "入力 {db} dBFS", { db: rx.level_db.toFixed(0) })}</span>{/if}
-        {#if rx?.snr_db != null}<span>{t("rx.snr", "SNR {snr} dB", { snr: rx.snr_db.toFixed(0) })}</span>{/if}
-        {#if rx?.offset_hz != null}<span>{t("rx.offset", "同調ずれ {off} Hz", { off: (rx.offset_hz >= 0 ? "+" : "") + rx.offset_hz.toFixed(0) })}</span>{/if}
-        {#if rx && rx.frames_ok + rx.frames_lost > 0}<span>{t("rx.frames", "フレーム 正常 {ok} / 欠落 {lost}", { ok: rx.frames_ok, lost: rx.frames_lost })}</span>{/if}
+      <div class="meters">
+        <Meter
+          label={t("rx.levelLabel", "入力")}
+          value={rx?.running ? rx.level_db : null}
+          min={-60}
+          max={0}
+          unit="dBFS"
+          ticks={[-60, -40, -20, 0]}
+          zones={[{ from: -6, to: 0, color: "var(--danger)" }]}
+        />
+        <Meter
+          label="SNR"
+          value={rx?.snr_db ?? null}
+          min={0}
+          max={40}
+          unit="dB"
+          ticks={[0, 10, 20, 30, 40]}
+          zones={[
+            { from: 0, to: 8, color: "var(--danger)" },
+            { from: 20, to: 40, color: "var(--ok)" },
+          ]}
+        />
+        <div class="meter-text muted num">
+          {#if rx?.offset_hz != null}<span>{t("rx.offset", "同調ずれ {off} Hz", { off: (rx.offset_hz >= 0 ? "+" : "") + rx.offset_hz.toFixed(0) })}</span>{/if}
+          {#if rx && rx.frames_ok + rx.frames_lost > 0}<span>{t("rx.frames", "フレーム 正常 {ok} / 欠落 {lost}", { ok: rx.frames_ok, lost: rx.frames_lost })}</span>{/if}
+        </div>
       </div>
 
       <TileImage
@@ -299,11 +322,11 @@
           {#if rx.comment}<span class="ellipsis">{rx.comment}</span>{/if}
           <span class="num">{t("rx.tiles", "{got}/{all} タイル", { got: rx.received, all: rx.tiles })}</span>
         </div>
-        {#if rx.missing.length}
-          <div class="muted small">
-            {t("rx.missing", "未受信")}: <span class="mono">{rx.missing_ranges}</span>
-            {#if rx.bad_lanes.length} · {t("rx.badLanes", "受信できなかったレーン")}: {rx.bad_lanes.join(", ")}{/if}
-          </div>
+        {#if rx.tiles > 0}
+          <MiniMap tiles={rx.tiles} width={rx.width} tileSize={rx.tile_size} missing={rx.missing} />
+        {/if}
+        {#if rx.missing.length && rx.bad_lanes.length}
+          <div class="muted small">{t("rx.badLanes", "受信できなかったレーン")}: {rx.bad_lanes.join(", ")}</div>
         {/if}
       {/if}
 
@@ -520,8 +543,14 @@
   .meters {
     display: flex;
     flex-wrap: wrap;
-    gap: 14px;
-    min-height: 1.4em;
+    gap: 18px;
+    align-items: flex-end;
+  }
+  .meter-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    align-self: center;
   }
   .rxinfo {
     display: flex;

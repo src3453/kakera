@@ -51,6 +51,7 @@ export const en: Record<string, string> = {
   "rx.snr": "SNR {snr} dB",
   "rx.offset": "Tuning {off} Hz",
   "rx.level": "Input {db} dBFS",
+  "rx.levelLabel": "Input",
   "rx.none": "Nothing received yet",
   "log.title": "Log",
   "set.title": "Settings",

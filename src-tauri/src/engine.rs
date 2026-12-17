@@ -184,14 +184,14 @@ fn session_seed() -> u16 {
 impl Shared {
     pub fn log(&self, kind: &'static str, text: impl Into<String>) {
         let id = self.log_id.fetch_add(1, Ordering::SeqCst) as u64 + 1;
-        let mut l = self.log.lock().unwrap();
+        let mut l = self.log.lock().unwrap_or_else(|e| e.into_inner());
         l.push_back(LogEntry { id, t: self.started.elapsed().as_secs_f32(), kind, text: text.into() });
         while l.len() > 300 {
             l.pop_front();
         }
     }
     pub fn log_after(&self, after: u64) -> Vec<LogEntry> {
-        self.log.lock().unwrap().iter().filter(|e| e.id > after).cloned().collect()
+        self.log.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|e| e.id > after).cloned().collect()
     }
 
     // ------------------------------------------------------------ settings
@@ -202,7 +202,7 @@ impl Shared {
                 self.apply_settings(v);
             }
         }
-        *self.config_path.lock().unwrap() = Some(path);
+        *self.config_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
     }
     pub fn apply_settings(&self, mut s: Settings) {
         if let Some(p) = ModemConfig::preset(&s.preset) {
@@ -210,19 +210,19 @@ impl Shared {
         }
         s.callsign = s.callsign.trim().to_ascii_uppercase();
         let modem_changed = {
-            let cur = self.settings.lock().unwrap();
+            let cur = self.settings.lock().unwrap_or_else(|e| e.into_inner());
             cur.modem != s.modem
         };
-        *self.settings.lock().unwrap() = s.clone();
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = s.clone();
         if modem_changed {
-            let mut rx = self.rx.lock().unwrap();
+            let mut rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
             rx.stream = StreamRx::new(s.modem.clone());
             if let Some(inp) = &rx.input {
                 let rate = inp.rate;
                 rx.resampler = Some(StreamResampler::new(rate, s.modem.sample_rate));
             }
         }
-        if let Some(p) = self.config_path.lock().unwrap().as_ref() {
+        if let Some(p) = self.config_path.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             if let Some(d) = p.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
@@ -234,7 +234,7 @@ impl Shared {
     pub fn load_image(&self, path: &str) -> Result<(u32, u32), String> {
         let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
         let name = PathBuf::from(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let mut tx = self.tx.lock().unwrap();
+        let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         let dims = img.dimensions();
         tx.source = Some(img);
         tx.source_name = name;
@@ -246,8 +246,8 @@ impl Shared {
 
     /// Encode the current image with the current settings (cached).
     pub fn prepare(&self) -> Result<TxPreview, String> {
-        let s = self.settings.lock().unwrap().clone();
-        let mut tx = self.tx.lock().unwrap();
+        let s = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         let src = tx.source.as_ref().ok_or("画像が読み込まれていません")?;
         let key = format!(
             "{}|{}|{}|{}x{}|{}|{}",
@@ -293,12 +293,12 @@ impl Shared {
     /// Build the complete transmission (voice ID + data). `only`: re-send these tiles.
     pub fn build_image_audio(&self, only: Option<Vec<u16>>, avoid_lanes: u64) -> Result<Vec<f32>, String> {
         self.prepare()?;
-        let s = self.settings.lock().unwrap().clone();
+        let s = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if s.callsign.is_empty() {
             return Err("コールサインを設定してください".into());
         }
         let (audio, session) = {
-            let tx = self.tx.lock().unwrap();
+            let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
             let p = tx.prepared.as_ref().unwrap();
             let sub;
             let use_p = match &only {
@@ -325,12 +325,12 @@ impl Shared {
     }
 
     pub fn build_nak_audio(&self) -> Result<Vec<f32>, String> {
-        let s = self.settings.lock().unwrap().clone();
+        let s = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if s.callsign.is_empty() {
             return Err("コールサインを設定してください".into());
         }
         let (to, session, missing, bad) = {
-            let rx = self.rx.lock().unwrap();
+            let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
             let h = rx.asm.header.as_ref().ok_or("まだ画像ヘッダーを受信していません")?;
             (h.callsign.clone(), rx.asm.session.unwrap_or(0), rx.asm.missing(), rx.asm.bad_lanes())
         };
@@ -351,7 +351,7 @@ impl Shared {
 
     /// Key the rig and play. Blocks the calling thread.
     pub fn run_tx(&self, audio: Vec<f32>) -> Result<(), String> {
-        let s = self.settings.lock().unwrap().clone();
+        let s = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if self.transmitting.swap(true, Ordering::SeqCst) {
             return Err("送信中です".into());
         }
@@ -380,21 +380,21 @@ impl Shared {
 
     // ------------------------------------------------------------ receive side
     pub fn rx_start(self: &Arc<Self>) -> Result<String, String> {
-        let dev = self.settings.lock().unwrap().input_device.clone();
-        self.rx.lock().unwrap().input = None; // stop the previous stream first
+        let dev = self.settings.lock().unwrap_or_else(|e| e.into_inner()).input_device.clone();
+        self.rx.lock().unwrap_or_else(|e| e.into_inner()).input = None; // stop the previous stream first
         let me = self.clone();
         let h = audio::start_input(
             dev,
             Box::new(move |x: &[f32]| {
-                let mut p = me.pending.lock().unwrap();
+                let mut p = me.pending.lock().unwrap_or_else(|e| e.into_inner());
                 if p.len() < 48000 * 30 {
                     p.extend_from_slice(x);
                 }
             }),
         )?;
-        let modem_rate = self.settings.lock().unwrap().modem.sample_rate;
+        let modem_rate = self.settings.lock().unwrap_or_else(|e| e.into_inner()).modem.sample_rate;
         let name = format!("{} ({} Hz)", h.name, h.rate);
-        let mut rx = self.rx.lock().unwrap();
+        let mut rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
         rx.resampler = Some(StreamResampler::new(h.rate, modem_rate));
         rx.input = Some(h);
         drop(rx);
@@ -402,15 +402,15 @@ impl Shared {
         Ok(name)
     }
     pub fn rx_stop(&self) {
-        let mut rx = self.rx.lock().unwrap();
+        let mut rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
         rx.input = None;
         rx.resampler = None;
         rx.receiving = false;
-        self.pending.lock().unwrap().clear();
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     pub fn rx_reset(&self) {
-        let mut rx = self.rx.lock().unwrap();
-        let cfg = self.settings.lock().unwrap().modem.clone();
+        let mut rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = self.settings.lock().unwrap_or_else(|e| e.into_inner()).modem.clone();
         rx.stream = StreamRx::new(cfg);
         rx.asm = Assembler::default();
         rx.image_rev += 1;
@@ -432,7 +432,7 @@ impl Shared {
             }
         };
         let mono: Vec<f32> = s.chunks(ch).map(|c| c[0]).collect();
-        let cfg = self.settings.lock().unwrap().modem.clone();
+        let cfg = self.settings.lock().unwrap_or_else(|e| e.into_inner()).modem.clone();
         let x = station_id::resample(&mono, spec.sample_rate, cfg.sample_rate);
         self.log("info", format!("ファイルを復号: {path}"));
         let ev = kakera_core::modem::demodulate(&cfg, &x);
@@ -441,8 +441,8 @@ impl Shared {
     }
 
     fn handle_events(&self, ev: Vec<RxEvent>) {
-        let my_call = self.settings.lock().unwrap().callsign.clone();
-        let mut rx = self.rx.lock().unwrap();
+        let my_call = self.settings.lock().unwrap_or_else(|e| e.into_inner()).callsign.clone();
+        let mut rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
         let mut naks: Vec<(u16, Nak)> = Vec::new();
         for e in &ev {
             let before_header = rx.asm.header.clone();
@@ -490,7 +490,7 @@ impl Shared {
         rx.image_rev += 1;
         drop(rx);
         // NAKs addressed to us: merge chunks of one request
-        let mut tx = self.tx.lock().unwrap();
+        let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         for (session, n) in naks {
             if !my_call.is_empty() && !n.to.eq_ignore_ascii_case(&my_call) {
                 continue;
@@ -553,12 +553,12 @@ fn rx_worker(sh: Arc<Shared>) {
         (0..SPECTRUM_FFT).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / SPECTRUM_FFT as f32).cos()).collect();
     let mut last_poll = Instant::now();
     loop {
-        std::thread::sleep(Duration::from_millis(100));
-        let chunk = std::mem::take(&mut *sh.pending.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+        let chunk = std::mem::take(&mut *sh.pending.lock().unwrap_or_else(|e| e.into_inner()));
         if sh.transmitting.load(Ordering::SeqCst) {
             continue; // do not decode our own transmission
         }
-        let mut rx = sh.rx.lock().unwrap();
+        let mut rx = sh.rx.lock().unwrap_or_else(|e| e.into_inner());
         let Some(rs) = rx.resampler.as_mut() else { continue };
         let x = rs.process(&chunk);
         rx.stream.push(&x);
@@ -568,7 +568,7 @@ fn rx_worker(sh: Arc<Shared>) {
         if !x.is_empty() {
             let n = x.len() as f32;
             let rms = (x.iter().map(|v| v * v).sum::<f32>() / n).sqrt();
-            *sh.level_db.lock().unwrap() = 20.0 * rms.max(1e-6).log10();
+            *sh.level_db.lock().unwrap_or_else(|e| e.into_inner()) = 20.0 * rms.max(1e-6).log10();
         }
         if tail.len() == SPECTRUM_FFT {
             let mut buf: Vec<Complex<f32>> = tail.iter().zip(&window).map(|(v, w)| Complex::new(v * w, 0.0)).collect();
@@ -585,9 +585,9 @@ fn rx_worker(sh: Arc<Shared>) {
                     (((db + 100.0) / 90.0).clamp(0.0, 1.0) * 255.0) as u8
                 })
                 .collect();
-            *sh.spectrum.lock().unwrap() = line;
+            *sh.spectrum.lock().unwrap_or_else(|e| e.into_inner()) = line;
         }
-        if last_poll.elapsed() >= Duration::from_millis(500) {
+        if last_poll.elapsed() >= Duration::from_millis(200) {
             last_poll = Instant::now();
             let ev = rx.stream.poll();
             drop(rx);
@@ -634,7 +634,7 @@ pub struct RxStatus {
 
 impl Shared {
     pub fn rx_status(&self, log_after: u64) -> RxStatus {
-        let rx = self.rx.lock().unwrap();
+        let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
         let h = rx.asm.header.as_ref();
         let missing = rx.asm.missing();
         let band = rx.stream.cfg.occupied_band();
@@ -642,7 +642,7 @@ impl Shared {
             running: rx.input.is_some(),
             device: rx.input.as_ref().map(|i| format!("{} ({} Hz)", i.name, i.rate)),
             receiving: rx.receiving,
-            level_db: *self.level_db.lock().unwrap(),
+            level_db: *self.level_db.lock().unwrap_or_else(|e| e.into_inner()),
             snr_db: rx.snr_db,
             offset_hz: rx.offset_hz,
             callsign: h.map(|h| h.callsign.clone()),
@@ -667,7 +667,7 @@ impl Shared {
     }
 
     pub fn rx_png(&self) -> Vec<u8> {
-        let rx = self.rx.lock().unwrap();
+        let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
         let Some(img) = rx.asm.image.as_ref() else { return Vec::new() };
         let mut png = Vec::new();
         let _ = img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
@@ -675,7 +675,7 @@ impl Shared {
     }
 
     pub fn tiles_x(&self) -> u32 {
-        let rx = self.rx.lock().unwrap();
+        let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
         rx.asm.header.as_ref().map(|h| codec::tiles_x(h.width as u32, h.codec)).unwrap_or(0)
     }
 }
@@ -700,8 +700,8 @@ mod tests {
         s.voice_after = false;
         s.preset = "fm".into();
         sh.apply_settings(s);
-        assert_eq!(sh.settings.lock().unwrap().callsign, "JA1ZZZ");
-        assert_eq!(sh.settings.lock().unwrap().modem, ModemConfig::preset_fm());
+        assert_eq!(sh.settings.lock().unwrap_or_else(|e| e.into_inner()).callsign, "JA1ZZZ");
+        assert_eq!(sh.settings.lock().unwrap_or_else(|e| e.into_inner()).modem, ModemConfig::preset_fm());
 
         sh.load_image(src.to_str().unwrap()).unwrap();
         let p = sh.prepare().unwrap();
@@ -726,7 +726,7 @@ mod tests {
         // a NAK addressed to us shows up as an incoming request
         let nak = kakera_core::transmit_nak("JA2YYY", "JA1ZZZ", p.session, vec![1, 2, 3, 40], 0b10, &ModemConfig::preset_fm());
         sh.handle_events(kakera_core::modem::demodulate(&ModemConfig::preset_fm(), &nak));
-        let n = sh.tx.lock().unwrap().incoming_nak.clone().unwrap();
+        let n = sh.tx.lock().unwrap_or_else(|e| e.into_inner()).incoming_nak.clone().unwrap();
         assert_eq!(n.from, "JA2YYY");
         assert_eq!(n.tiles, vec![1, 2, 3, 40]);
         assert_eq!(n.bad_lanes, vec![1]);

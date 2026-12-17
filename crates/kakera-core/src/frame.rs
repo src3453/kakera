@@ -200,7 +200,11 @@ pub fn rs_encode(payload: &[u8], parity: usize) -> Vec<u8> {
 pub fn rs_decode(codeword: &[u8], parity: usize) -> Option<Vec<u8>> {
     let mut cw = codeword.to_vec();
     whiten(&mut cw);
-    reed_solomon::Decoder::new(parity).correct(&mut cw, None).ok().map(|b| b.data().to_vec())
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reed_solomon::Decoder::new(parity).correct(&mut cw, None).ok().map(|b| b.data().to_vec())
+    }))
+    .ok()
+    .flatten()
 }
 
 /// Soft-decision front end for RS: try a plain decode first, then declare the
@@ -214,7 +218,13 @@ pub fn rs_decode_soft(soft: &[f32], parity: usize) -> Option<Vec<u8>> {
     let dec = reed_solomon::Decoder::new(parity);
     let try_dec = |er: Option<&[u8]>| {
         let mut c = cw.clone();
-        dec.correct(&mut c, er).ok().map(|b| b.data().to_vec())
+        // reed-solomon 0.2.1 can panic (division by zero) on heavily corrupted
+        // input instead of returning Err; treat that as uncorrectable.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            dec.correct(&mut c, er).ok().map(|b| b.data().to_vec())
+        }))
+        .ok()
+        .flatten()
     };
     if let Some(d) = try_dec(None) {
         return Some(d);

@@ -12,7 +12,7 @@ use tauri::{Manager, State};
 
 #[tauri::command]
 fn get_settings(engine: State<'_, Engine>) -> Settings {
-    engine.shared.settings.lock().unwrap().clone()
+    engine.shared.settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 #[tauri::command]
@@ -21,7 +21,7 @@ fn set_settings(engine: State<'_, Engine>, settings: Settings) -> Result<Setting
         settings.modem.validate()?;
     }
     engine.shared.apply_settings(settings);
-    Ok(engine.shared.settings.lock().unwrap().clone())
+    Ok(engine.shared.settings.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
 #[derive(Serialize)]
@@ -61,7 +61,7 @@ fn list_serial_ports() -> Vec<String> {
 
 #[tauri::command]
 fn voice_id_text(engine: State<'_, Engine>) -> String {
-    let s = engine.shared.settings.lock().unwrap();
+    let s = engine.shared.settings.lock().unwrap_or_else(|e| e.into_inner());
     if s.voice_text.trim().is_empty() { kakera_core::station_id::id_text(&s.callsign) } else { s.voice_text.clone() }
 }
 
@@ -80,7 +80,7 @@ async fn tx_prepare(engine: State<'_, Engine>) -> Result<TxPreview, String> {
 
 #[tauri::command]
 fn get_tx_preview(engine: State<'_, Engine>) -> Response {
-    Response::new(engine.shared.tx.lock().unwrap().preview_png.clone())
+    Response::new(engine.shared.tx.lock().unwrap_or_else(|e| e.into_inner()).preview_png.clone())
 }
 
 /// Start transmitting in the background. `only` = re-send these tiles, `avoid_lanes` = lanes to skip.
@@ -92,12 +92,12 @@ fn transmit(engine: State<'_, Engine>, only: Option<Vec<u16>>, avoid_lanes: Opti
     let mask = avoid_lanes.unwrap_or_default().iter().fold(0u64, |m, l| m | 1 << l);
     let sh = engine.shared.clone();
     std::thread::spawn(move || {
-        sh.tx.lock().unwrap().phase = "準備中".into();
+        sh.tx.lock().unwrap_or_else(|e| e.into_inner()).phase = "準備中".into();
         let r = sh.build_image_audio(only.clone(), mask).and_then(|a| {
-            sh.tx.lock().unwrap().phase = "送信中".into();
+            sh.tx.lock().unwrap_or_else(|e| e.into_inner()).phase = "送信中".into();
             sh.run_tx(a)
         });
-        let mut tx = sh.tx.lock().unwrap();
+        let mut tx = sh.tx.lock().unwrap_or_else(|e| e.into_inner());
         tx.phase.clear();
         tx.error = r.err();
         if only.is_some() && tx.error.is_none() {
@@ -114,9 +114,9 @@ fn send_nak(engine: State<'_, Engine>) -> Result<(), String> {
     }
     let sh = engine.shared.clone();
     std::thread::spawn(move || {
-        sh.tx.lock().unwrap().phase = "再送要求".into();
+        sh.tx.lock().unwrap_or_else(|e| e.into_inner()).phase = "再送要求".into();
         let r = sh.build_nak_audio().and_then(|a| sh.run_tx(a));
-        let mut tx = sh.tx.lock().unwrap();
+        let mut tx = sh.tx.lock().unwrap_or_else(|e| e.into_inner());
         tx.phase.clear();
         tx.error = r.err();
     });
@@ -133,7 +133,7 @@ async fn save_tx_wav(engine: State<'_, Engine>, path: String) -> Result<f32, Str
     let sh = engine.shared.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let a = sh.build_image_audio(None, 0)?;
-        let fs = sh.settings.lock().unwrap().modem.sample_rate;
+        let fs = sh.settings.lock().unwrap_or_else(|e| e.into_inner()).modem.sample_rate;
         write_wav(&path, &a, fs)?;
         sh.log("info", format!("WAV に保存: {path}"));
         Ok(a.len() as f32 / fs as f32)
@@ -166,10 +166,10 @@ struct TxStatus {
 #[tauri::command]
 fn get_tx_status(engine: State<'_, Engine>) -> TxStatus {
     let sh = &engine.shared;
-    let fs = sh.settings.lock().unwrap().modem.sample_rate as f32;
+    let fs = sh.settings.lock().unwrap_or_else(|e| e.into_inner()).modem.sample_rate as f32;
     let total = sh.tx_total.load(Ordering::Relaxed);
     let pos = sh.tx_pos.load(Ordering::Relaxed);
-    let tx = sh.tx.lock().unwrap();
+    let tx = sh.tx.lock().unwrap_or_else(|e| e.into_inner());
     TxStatus {
         transmitting: sh.transmitting.load(Ordering::SeqCst),
         phase: tx.phase.clone(),
@@ -184,7 +184,7 @@ fn get_tx_status(engine: State<'_, Engine>) -> TxStatus {
 
 #[tauri::command]
 fn dismiss_nak(engine: State<'_, Engine>) {
-    engine.shared.tx.lock().unwrap().incoming_nak = None;
+    engine.shared.tx.lock().unwrap_or_else(|e| e.into_inner()).incoming_nak = None;
 }
 
 // ---------------------------------------------------------------- receive
@@ -238,7 +238,7 @@ fn save_rx_image(engine: State<'_, Engine>, path: String) -> Result<(), String> 
 /// One waterfall line (u8 per bin).
 #[tauri::command]
 fn get_spectrum(engine: State<'_, Engine>) -> Response {
-    Response::new(engine.shared.spectrum.lock().unwrap().clone())
+    Response::new(engine.shared.spectrum.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
