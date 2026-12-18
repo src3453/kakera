@@ -146,7 +146,7 @@ fn run_rx(cfg: &ModemConfig, a: &[f32]) -> Assembler {
 
 #[test]
 fn new_modulations_loopback() {
-    for name in ["ssb-fsk4", "ssb-bpsk", "ssb-qpsk"] {
+    for name in ["ssb-fsk4", "ssb-bpsk", "ssb-qpsk", "ssb-gmsk", "ssb-single", "ssb-single-bpsk"] {
         let cfg = ModemConfig::preset(name).unwrap();
         cfg.validate().unwrap();
         let (mut a, _) =
@@ -162,7 +162,7 @@ fn new_modulations_loopback() {
 #[test]
 fn new_modulations_offset_and_clock_error() {
     let mut bad = Vec::new();
-    for name in ["ssb-fsk4", "ssb-bpsk", "ssb-qpsk"] {
+    for name in ["ssb-fsk4", "ssb-bpsk", "ssb-qpsk", "ssb-gmsk", "ssb-single", "ssb-single-bpsk"] {
         let cfg = ModemConfig::preset(name).unwrap();
         let (a, _) = kakera_core::transmit_image(&card(), "JA1ZZZ", "", 1, &ImageConfig::default(), &cfg, 0).unwrap();
         // +37 Hz tuning error (analytic-signal frequency shift)
@@ -212,4 +212,30 @@ fn shift_hz(x: &[f32], hz: f32, fs: f32) -> Vec<f32> {
             z.re * ph.cos() - z.im * ph.sin()
         })
         .collect()
+}
+
+#[test]
+fn noecc_preset_roundtrip() {
+    let cfg = ModemConfig::preset("ssb-noecc").unwrap();
+    assert_eq!(cfg.frame_parity, 0);
+    let payload: Vec<u8> = (0..cfg.frame_data as u8).collect();
+    let cw = kakera_core::frame::rs_encode(&payload, 0);
+    assert_eq!(cw.len(), payload.len());
+    assert_eq!(kakera_core::frame::rs_decode(&cw, 0).unwrap(), payload);
+}
+
+#[test]
+fn noecc_modem_clean() {
+    let cfg = ModemConfig::preset("ssb-noecc").unwrap();
+    let run = |sd: f32| {
+        let (mut a, _) =
+            kakera_core::transmit_image(&card(), "JA1ZZZ", "t", 7, &ImageConfig::default(), &cfg, 0).unwrap();
+        noise(&mut a, sd);
+        let mut asm = Assembler::default();
+        for e in modem::demodulate(&cfg, &a) {
+            asm.feed(&e);
+        }
+        asm
+    };
+    assert_eq!(run(0.0).missing(), Vec::<u16>::new());
 }

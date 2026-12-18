@@ -5,7 +5,7 @@ use std::collections::HashMap;
 fn usage() -> ! {
     eprintln!(
         "usage:
-  kakera tx  <image> <out.wav> --call CALL [--preset ssb|fm|cable|ssb-fsk4|ssb-bpsk|ssb-qpsk] [--mod fsk2|fsk4|bpsk|qpsk] [--quality 1-100]
+  kakera tx  <image> <out.wav> --call CALL [--preset ssb|fm|cable|ssb-fsk4|ssb-bpsk|ssb-qpsk|ssb-gmsk|ssb-single|ssb-single-bpsk|ssb-noecc] [--mod fsk2|fsk4|bpsk|qpsk|gmsk] [--quality 1-100]
              [--codec dct16|raw8|analog] [--order raster|interleaved|center|random] [--only 1,5-9]
              [--session N] [--comment TEXT] [--voice] [--no-overlay] [--avoid-lanes 3,5]
   kakera rx  <in.wav> <out.png> [--preset ..]        decode, list missing tiles

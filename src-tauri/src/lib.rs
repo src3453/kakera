@@ -34,7 +34,7 @@ struct PresetInfo {
 
 #[tauri::command]
 fn presets() -> Vec<PresetInfo> {
-    ["ssb", "ssb-fsk4", "ssb-bpsk", "ssb-qpsk", "fm", "cable"]
+    ["ssb", "ssb-fsk4", "ssb-bpsk", "ssb-qpsk", "ssb-gmsk", "ssb-single", "ssb-single-bpsk", "ssb-noecc", "fm", "cable"]
         .into_iter()
         .map(|id| {
             let m = ModemConfig::preset(id).unwrap();
@@ -241,6 +241,18 @@ fn get_spectrum(engine: State<'_, Engine>) -> Response {
     Response::new(engine.shared.spectrum.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
+/// Recent decision points as i8 (x, y) pairs.
+#[tauri::command]
+fn get_constellation(engine: State<'_, Engine>) -> Response {
+    Response::new(engine.shared.constellation.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect::<Vec<u8>>())
+}
+
+/// Recent eye traces as i8, `EYE_N` samples each.
+#[tauri::command]
+fn get_eye(engine: State<'_, Engine>) -> Response {
+    Response::new(engine.shared.eye.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect::<Vec<u8>>())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -278,6 +290,8 @@ pub fn run() {
             rx_tiles_x,
             save_rx_image,
             get_spectrum,
+            get_constellation,
+            get_eye,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

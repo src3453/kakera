@@ -105,6 +105,26 @@ export function installDevMock() {
       ],
     }),
     get_rx_image: () => testPng(320, 240, true),
+    get_constellation: () => {
+      const b = new Int8Array(800);
+      for (let i = 0; i < 400; i++) {
+        const k = Math.floor(Math.random() * 4);
+        const a = Math.PI / 4 + (k * Math.PI) / 2 + (Math.random() - 0.5) * 0.4;
+        b[i * 2] = Math.cos(a) * 120; b[i * 2 + 1] = Math.sin(a) * 120;
+      }
+      return b.buffer;
+    },
+    get_eye: () => {
+      const b = new Int8Array(24 * 40);
+      for (let t = 0; t < 40; t++) {
+        const a = Math.random() < 0.5 ? -1 : 1, c = Math.random() < 0.5 ? -1 : 1;
+        for (let j = 0; j < 24; j++) {
+          const u = Math.min(1, Math.max(0, (j - 12) / 6));
+          b[t * 24 + j] = (a + (c - a) * u) * 110 + (Math.random() - 0.5) * 12;
+        }
+      }
+      return b.buffer;
+    },
     get_spectrum: () => {
       const b = new Uint8Array(512);
       const tt = (performance.now() - t0) / 100;

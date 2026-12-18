@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 /// * `Fsk2` / `Fsk4`: non-coherent FSK, 1 / 2 bits per symbol (tone spacing = `shift`).
 /// * `Bpsk` / `Qpsk`: differential PSK on the lane centre frequency, 1 / 2 bits per
 ///   symbol. Differential, so no carrier phase recovery is needed.
+/// * `Gmsk`: Gaussian-filtered MSK (BT = 0.5), 1 bit per symbol, constant envelope. The
+///   lane carries centre +- baud/4; the receiver is a frequency discriminator.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Modulation {
@@ -16,17 +18,22 @@ pub enum Modulation {
     Fsk4,
     Bpsk,
     Qpsk,
+    Gmsk,
 }
 
 impl Modulation {
     pub fn bits_per_symbol(self) -> usize {
         match self {
-            Modulation::Fsk2 | Modulation::Bpsk => 1,
+            Modulation::Fsk2 | Modulation::Bpsk | Modulation::Gmsk => 1,
             Modulation::Fsk4 | Modulation::Qpsk => 2,
         }
     }
     pub fn is_psk(self) -> bool {
         matches!(self, Modulation::Bpsk | Modulation::Qpsk)
+    }
+    /// Single-carrier (PSK / GMSK) modes: no separate FSK tones, the lane has one centre.
+    pub fn is_carrier(self) -> bool {
+        matches!(self, Modulation::Bpsk | Modulation::Qpsk | Modulation::Gmsk)
     }
     /// Number of FSK tones per lane (1 for PSK: just the carrier).
     pub fn tones(self) -> usize {
@@ -42,6 +49,7 @@ impl Modulation {
             Modulation::Fsk4 => "fsk4",
             Modulation::Bpsk => "bpsk",
             Modulation::Qpsk => "qpsk",
+            Modulation::Gmsk => "gmsk",
         }
     }
     pub fn from_name(s: &str) -> Option<Self> {
@@ -50,6 +58,7 @@ impl Modulation {
             "fsk4" | "4fsk" => Some(Modulation::Fsk4),
             "bpsk" => Some(Modulation::Bpsk),
             "qpsk" => Some(Modulation::Qpsk),
+            "gmsk" => Some(Modulation::Gmsk),
             _ => None,
         }
     }
@@ -102,6 +111,7 @@ impl ModemConfig {
     pub fn mark(&self, lane: usize) -> f32 {
         match self.modulation {
             Modulation::Bpsk | Modulation::Qpsk => self.center(lane),
+            Modulation::Gmsk => self.center(lane) + self.baud as f32 / 4.0,
             m => self.tone(lane, m.tones() - 1),
         }
     }
@@ -109,14 +119,14 @@ impl ModemConfig {
     /// tone, or for PSK the point half-way to the next lane.
     pub fn space(&self, lane: usize) -> f32 {
         match self.modulation {
-            Modulation::Bpsk | Modulation::Qpsk => self.center(lane) + self.lane_spacing / 2.0,
+            Modulation::Bpsk | Modulation::Qpsk | Modulation::Gmsk => self.center(lane) + self.lane_spacing / 2.0,
             _ => self.tone(lane, 0),
         }
     }
     /// Occupied audio band (approx., Carson-ish: tone span + 2*baud per lane; PSK: +-baud).
     pub fn occupied_band(&self) -> (f32, f32) {
         let half = match self.modulation {
-            Modulation::Bpsk | Modulation::Qpsk => self.baud as f32,
+            Modulation::Bpsk | Modulation::Qpsk | Modulation::Gmsk => self.baud as f32,
             m => self.shift * (m.tones() - 1) as f32 / 2.0 + self.baud as f32,
         };
         (self.center(0) - half, self.center(self.lanes - 1) + half)
@@ -154,9 +164,9 @@ impl ModemConfig {
             return Err("lane_spacing too small for shift + baud".into());
         }
         match self.modulation {
-            Modulation::Bpsk | Modulation::Qpsk => {
+            Modulation::Bpsk | Modulation::Qpsk | Modulation::Gmsk => {
                 if self.lane_spacing < 2.0 * self.baud as f32 {
-                    return Err("lane_spacing must be >= 2 * baud for PSK".into());
+                    return Err("lane_spacing must be >= 2 * baud for PSK / GMSK".into());
                 }
             }
             m => {
@@ -229,11 +239,46 @@ impl ModemConfig {
     pub fn preset_ssb_qpsk() -> Self {
         Self { modulation: Modulation::Qpsk, ..Self::preset_ssb() }
     }
+    /// SSB with GMSK: constant envelope (no amplitude dips), 1 bit/symbol like BPSK.
+    pub fn preset_ssb_gmsk() -> Self {
+        Self { modulation: Modulation::Gmsk, ..Self::preset_ssb() }
+    }
+    /// Conventional single-carrier modem for comparison: one lane, 1200 baud differential
+    /// QPSK centred at 1.5 kHz (about 2.4 kHz wide). Fast (2400 bit/s raw), but a narrow
+    /// interferer or fade hits the only carrier, where the multi-lane presets lose one lane.
+    pub fn preset_ssb_single() -> Self {
+        Self {
+            sample_rate: 48000,
+            baud: 1200,
+            first_center: 1500.0,
+            lane_spacing: 2400.0,
+            lanes: 1,
+            shift: 100.0,
+            frame_data: 128,
+            frame_parity: 32,
+            preamble_symbols: 480,
+            max_freq_offset: 150.0,
+            modulation: Modulation::Qpsk,
+        }
+    }
+    /// As `ssb-single` but differential BPSK (half the rate, ~3 dB more noise margin).
+    pub fn preset_ssb_single_bpsk() -> Self {
+        Self { modulation: Modulation::Bpsk, ..Self::preset_ssb_single() }
+    }
+    /// Experimental: like `ssb` but without Reed-Solomon. Frames are protected by the
+    /// CRC-32 only, so one bit error loses the whole frame (the UI shows which tiles).
+    pub fn preset_ssb_noecc() -> Self {
+        Self { frame_data: 160, frame_parity: 0, ..Self::preset_ssb() }
+    }
     pub fn preset(name: &str) -> Option<Self> {
         match name {
             "ssb-fsk4" => Some(Self::preset_ssb_fsk4()),
             "ssb-bpsk" => Some(Self::preset_ssb_bpsk()),
             "ssb-qpsk" => Some(Self::preset_ssb_qpsk()),
+            "ssb-gmsk" => Some(Self::preset_ssb_gmsk()),
+            "ssb-single" => Some(Self::preset_ssb_single()),
+            "ssb-single-bpsk" => Some(Self::preset_ssb_single_bpsk()),
+            "ssb-noecc" => Some(Self::preset_ssb_noecc()),
             "ssb" => Some(Self::preset_ssb()),
             "fm" => Some(Self::preset_fm()),
             "cable" => Some(Self::preset_cable()),

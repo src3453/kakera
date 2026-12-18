@@ -1,5 +1,5 @@
 //! Physical layer: N parallel lanes sharing one symbol clock. Each lane is 2FSK, 4FSK
-//! (tone energy decision) or differential BPSK / QPSK (see `config::Modulation`).
+//! (tone energy decision) differential BPSK / QPSK or GMSK (see `config::Modulation`).
 //!
 //! ```text
 //! burst = PREAMBLE(mark tone / carrier, P symbols) | 0101.. (16 bits) | BURST_SYNC (32 bits) | slot 0 | slot 1 | ...
@@ -24,6 +24,19 @@ const GRAY4: [u8; 4] = [0, 1, 3, 2];
 /// BPSK: bit 1 = no change, bit 0 = 180 deg. QPSK: bit1 = sign of Re, bit0 = sign of Im
 /// of the phase step, steps at +-45 and +-135 deg (Gray coded).
 const QPSK_STEP: [u8; 4] = [5, 3, 7, 1];
+
+/// GMSK Gaussian filter bandwidth-time product.
+const GMSK_BT: f32 = 0.5;
+
+/// Unit-sum Gaussian kernel (in samples) for the GMSK frequency pulse shaping.
+fn gmsk_kernel(sps: usize) -> Vec<f32> {
+    let sigma = sps as f32 * std::f32::consts::LN_2.sqrt() / (TAU * GMSK_BT);
+    let r = (2 * sps) as isize;
+    let mut k: Vec<f32> = (-r..=r).map(|i| (-0.5 * (i as f32 / sigma).powi(2)).exp()).collect();
+    let sum: f32 = k.iter().sum();
+    k.iter_mut().for_each(|v| *v /= sum);
+    k
+}
 
 /// Alternating 0/1 symbols (so 0101.. for 1 bit/symbol), then the burst sync.
 fn preamble_tail_bits(bps: usize) -> Vec<u8> {
@@ -53,6 +66,7 @@ pub fn modulate_ext(cfg: &ModemConfig, lanes: &[Vec<Frame>], analog: Option<&[an
     let md = cfg.modulation;
     let bps = md.bits_per_symbol();
     let psk = md.is_psk();
+    let gmsk = md == Modulation::Gmsk;
     let tail = preamble_tail_bits(bps);
     // Per symbol a "code": FSK = tone index, PSK = phase step in 45 degree units.
     let encode = |sym: u8| -> u8 {
@@ -61,9 +75,10 @@ pub fn modulate_ext(cfg: &ModemConfig, lanes: &[Vec<Frame>], analog: Option<&[an
             Modulation::Fsk4 => GRAY4[sym as usize],
             Modulation::Bpsk => if sym == 1 { 0 } else { 4 },
             Modulation::Qpsk => QPSK_STEP[sym as usize],
+            Modulation::Gmsk => sym,
         }
     };
-    let preamble_code = if psk { 0 } else { (md.tones() - 1) as u8 };
+    let preamble_code = if psk { 0 } else if gmsk { 1 } else { (md.tones() - 1) as u8 };
     let lane_bits: Vec<Vec<u8>> = lanes
         .iter()
         .map(|frames| {
@@ -75,6 +90,11 @@ pub fn modulate_ext(cfg: &ModemConfig, lanes: &[Vec<Frame>], analog: Option<&[an
             }
             let mut b = vec![preamble_code; cfg.preamble_symbols];
             b.extend(bits.chunks(bps).map(|c| encode(c.iter().fold(0u8, |a, &x| (a << 1) | x))));
+            if analog.is_none() {
+                // Tail padding: the 5 ms output ramp must not fall on the last data symbols
+                // (without FEC a single damaged bit loses the whole frame).
+                b.extend([preamble_code; 2]);
+            }
             b
         })
         .collect();
@@ -119,6 +139,18 @@ pub fn modulate_ext(cfg: &ModemConfig, lanes: &[Vec<Frame>], analog: Option<&[an
             }
             // keep the final symbol phase so the analogue part continues without a jump
             th_end = units as f32 * std::f32::consts::FRAC_PI_4;
+        } else if gmsk {
+            // Gaussian-filtered NRZ -> instantaneous frequency centre +- baud/4 (h = 0.5).
+            // Edges are held constant (preamble / tail padding are all ones).
+            let k = gmsk_kernel(sps);
+            let r = (k.len() / 2) as isize;
+            let n = (bits.len() * sps) as isize;
+            let nrz = |i: isize| if bits[(i.clamp(0, n - 1) as usize) / sps] == 1 { 1.0f32 } else { -1.0 };
+            let dev = cfg.baud as f32 / 4.0;
+            for i in 0..n {
+                let m: f32 = k.iter().enumerate().map(|(j, &w)| w * nrz(i + j as isize - r)).sum();
+                put(cfg.center(lane) + dev * m, i as usize, 1.0, 0.0);
+            }
         } else {
             for (s, &idx) in bits.iter().enumerate() {
                 let f = cfg.tone(lane, idx as usize);
@@ -191,6 +223,10 @@ fn tone_energy(x: &[f32], f: f32, fs: f32) -> f32 {
     s1 * s1 + s2 * s2 - c * s1 * s2
 }
 
+/// Eye diagram: samples per trace (two symbol periods) and traces per slot.
+pub const EYE_N: usize = 24;
+pub const EYE_TRACES: usize = 24;
+
 #[derive(Clone, Debug)]
 pub enum RxEvent {
     BurstStart { sample: usize, freq_offset: f32, snr_db: f32 },
@@ -198,6 +234,10 @@ pub enum RxEvent {
     FrameLost { slot: usize, lane: usize },
     /// One scanned analogue unit (no error correction). `slot` counts from 1 (slot 0 is the header).
     Analog { slot: usize, lane: usize, unit: usize, data: Vec<u8> },
+    /// Diagnostics of one slot: `points` = per symbol decision point of every lane
+    /// (PSK: unit phase-step vector, FSK: soft decision), `eye` = EYE_TRACES traces of
+    /// EYE_N samples (first soft decision of lane 0 over a two-symbol window).
+    Symbols { slot: usize, lane: usize, points: Vec<[f32; 2]>, eye: Vec<f32> },
     /// `complete`: the burst really ended (all slots or carrier gone), not just the end of the buffer.
     BurstEnd { sample: usize, complete: bool },
 }
@@ -216,6 +256,10 @@ impl<'a> Demod<'a> {
     /// `prev`: start of the preceding symbol (PSK decides on the phase step between the two;
     /// negative = not available). Only the first `bps` entries are meaningful.
     fn soft(&self, lane: usize, p: usize, prev: isize) -> [f32; 2] {
+        self.soft_of(self.point(lane, p, prev))
+    }
+    /// Decision point: FSK = soft decision, PSK = unit vector of the phase step.
+    fn point(&self, lane: usize, p: usize, prev: isize) -> [f32; 2] {
         let cfg = self.cfg;
         let Some(w) = self.x.get(p..p + self.sps) else { return [0.0; 2] };
         match cfg.modulation {
@@ -233,6 +277,7 @@ impl<'a> Demod<'a> {
                     [(e[2] + e[3] - e[0] - e[1]) / tot, (e[1] + e[2] - e[0] - e[3]) / tot]
                 }
             }
+            Modulation::Gmsk => [self.discriminate(w, cfg.center(lane) + self.off), 0.0],
             _ => {
                 if prev < 0 {
                     return [0.0; 2];
@@ -244,12 +289,52 @@ impl<'a> Demod<'a> {
                 // phase step = z_k * conj(z_prev)
                 let (re, im) = (ar * br + ai * bi, ai * br - ar * bi);
                 let mag = (re * re + im * im).sqrt() + 1e-12;
-                if cfg.modulation == Modulation::Bpsk {
-                    [(re / mag).clamp(-1.0, 1.0), 0.0]
-                } else {
-                    let k = std::f32::consts::SQRT_2;
-                    [(k * re / mag).clamp(-1.0, 1.0), (k * im / mag).clamp(-1.0, 1.0)]
-                }
+                [re / mag, im / mag]
+            }
+        }
+    }
+    /// Frequency discriminator for GMSK: mean frequency of the window `w` relative to `fc`,
+    /// in units of the nominal deviation baud/4 (+1 = bit 1).
+    /// Hann-windowed correlation Z0 at `fc` and the same with the window's derivative Z1:
+    /// d(phase)/dn = -Im(Z1 / Z0). The Hann window keeps the neighbouring lanes (and noise)
+    /// out, and weights the middle of the symbol, where there is least ISI.
+    fn discriminate(&self, w: &[f32], fc: f32) -> f32 {
+        let n = w.len();
+        let om = TAU as f64 * fc as f64 / self.fs as f64;
+        let (mc, ms) = (om.cos() as f32, -om.sin() as f32);
+        let wn = TAU as f64 / n as f64;
+        let (wc, ws) = (wn.cos() as f32, wn.sin() as f32);
+        let (mut er, mut ei) = (1f32, 0f32); // mixer e^{-j om n}
+        let (mut c, mut s) = (1f32, 0f32); // cos / sin(2 pi n / N)
+        let (mut z0r, mut z0i, mut z1r, mut z1i) = (0f32, 0f32, 0f32, 0f32);
+        let dw = std::f32::consts::PI / n as f32;
+        for &v in w {
+            let (yr, yi) = (v * er, v * ei);
+            let (h, dh) = (0.5 - 0.5 * c, dw * s);
+            z0r += h * yr;
+            z0i += h * yi;
+            z1r += dh * yr;
+            z1i += dh * yi;
+            let t = er * mc - ei * ms;
+            ei = er * ms + ei * mc;
+            er = t;
+            let t = c * wc - s * ws;
+            s = s * wc + c * ws;
+            c = t;
+        }
+        // Z1 * conj(Z0) / |Z0|^2 = -j * delta
+        let delta = -(z1i * z0r - z1r * z0i) / (z0r * z0r + z0i * z0i + 1e-12);
+        delta * self.fs / TAU / (self.cfg.baud as f32 / 4.0)
+    }
+    /// Soft bits in [-1, 1] (+ = 1) from a decision point.
+    fn soft_of(&self, pt: [f32; 2]) -> [f32; 2] {
+        match self.cfg.modulation {
+            Modulation::Fsk2 | Modulation::Fsk4 => pt,
+            Modulation::Bpsk => [pt[0].clamp(-1.0, 1.0), 0.0],
+            Modulation::Gmsk => [pt[0].clamp(-1.0, 1.0), 0.0],
+            Modulation::Qpsk => {
+                let k = std::f32::consts::SQRT_2;
+                [(k * pt[0]).clamp(-1.0, 1.0), (k * pt[1]).clamp(-1.0, 1.0)]
             }
         }
     }
@@ -514,12 +599,31 @@ pub fn demodulate(cfg: &ModemConfig, x: &[f32]) -> Vec<RxEvent> {
             let sym = sym0 + slope;
             let data0 = base + d1 - c1 * slope;
             scale = 0.5 * scale + 0.5 * (sym / sps as f64);
+            let at = |k: isize| (data0 + k as f64 * sym).round() as isize;
+            let mut points: Vec<[f32; 2]> = Vec::with_capacity(nsym * cfg.lanes);
+            let mut eye: Vec<f32> = Vec::new();
             for lane in 0..cfg.lanes {
                 let mut soft: Vec<f32> = Vec::with_capacity(nbits);
                 for i in 0..nsym {
-                    let at = |k: isize| (data0 + k as f64 * sym).round() as isize;
-                    let s = d.soft(lane, at(i as isize).max(0) as usize, at(i as isize - 1));
-                    soft.extend_from_slice(&s[..bps]);
+                    let pt = d.point(lane, at(i as isize).max(0) as usize, at(i as isize - 1));
+                    soft.extend_from_slice(&d.soft_of(pt)[..bps]);
+                    points.push(pt);
+                }
+                if lane == 0 {
+                    // eye: slide the decision window over [-sps/2, 3*sps/2) around every n-th symbol start
+                    let every = (nsym / EYE_TRACES).max(1);
+                    for i in (1..nsym).step_by(every).take(EYE_TRACES) {
+                        for j in 0..EYE_N {
+                            let off = (j as f64 / EYE_N as f64 * 2.0 - 0.5) * sps as f64;
+                            let q = at(i as isize) as f64 + off;
+                            let prev = q - sps as f64;
+                            eye.push(if q < 0.0 || prev < 0.0 {
+                                0.0
+                            } else {
+                                d.soft_of(d.point(0, q.round() as usize, prev.round() as isize))[0]
+                            });
+                        }
+                    }
                 }
                 match frame::rs_decode_soft(&soft, cfg.frame_parity).and_then(|pl| Frame::from_payload(&pl)) {
                     Some(f) => {
@@ -534,6 +638,7 @@ pub fn demodulate(cfg: &ModemConfig, x: &[f32]) -> Vec<RxEvent> {
                     None => ev.push(RxEvent::FrameLost { slot, lane }),
                 }
             }
+            ev.push(RxEvent::Symbols { slot, lane: 0, points, eye });
             prev = data0 - sync_syms * sym;
             prev_syms = cfg.frame_symbols() as f64;
             slot_pos = (p as f64 + nominal_slot * scale) as usize;

@@ -112,6 +112,9 @@ pub struct Shared {
     pub rx: Mutex<RxState>,
     pending: Mutex<Vec<f32>>,
     pub spectrum: Mutex<Vec<u8>>,
+    /// decision points (i8 pairs, +-127 = +-1) and eye traces (i8, EYE_N per trace), newest last
+    pub constellation: Mutex<VecDeque<u8>>,
+    pub eye: Mutex<VecDeque<u8>>,
     pub level_db: Mutex<f32>,
     log: Mutex<VecDeque<LogEntry>>,
     log_id: AtomicUsize,
@@ -130,6 +133,8 @@ pub struct Engine {
 /// Bins of the waterfall line returned by `spectrum`.
 pub const SPECTRUM_BINS: usize = 512;
 const SPECTRUM_FFT: usize = 8192;
+const MAX_POINTS: usize = 2000;
+const MAX_TRACES: usize = 60;
 
 pub fn fmt_ranges(ids: &[u16]) -> String {
     kakera_core::frame::to_ranges(ids.to_vec())
@@ -160,6 +165,8 @@ impl Engine {
             tx: Mutex::new(TxState { session: session_seed(), ..Default::default() }),
             pending: Mutex::new(Vec::new()),
             spectrum: Mutex::new(vec![0; SPECTRUM_BINS]),
+            constellation: Mutex::new(VecDeque::new()),
+            eye: Mutex::new(VecDeque::new()),
             level_db: Mutex::new(-120.0),
             log: Mutex::new(VecDeque::new()),
             log_id: AtomicUsize::new(0),
@@ -454,6 +461,8 @@ impl Shared {
             match e {
                 RxEvent::BurstStart { freq_offset, snr_db, .. } => {
                     rx.receiving = true;
+                    self.constellation.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    self.eye.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     rx.snr_db = Some(*snr_db);
                     rx.offset_hz = Some(*freq_offset);
                     self.log("rx", format!("バースト検出 同調ずれ {freq_offset:+.0} Hz / SNR {snr_db:.0} dB"));
@@ -474,6 +483,17 @@ impl Shared {
                     Body::Fill => {}
                 },
                 RxEvent::FrameLost { .. } => {}
+                RxEvent::Symbols { points, eye, .. } => {
+                    let q = |v: f32| (v.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8;
+                    let mut c = self.constellation.lock().unwrap_or_else(|e| e.into_inner());
+                    c.extend(points.iter().flat_map(|p| [q(p[0]), q(p[1])]));
+                    let over = c.len().saturating_sub(MAX_POINTS * 2);
+                    c.drain(..over);
+                    let mut y = self.eye.lock().unwrap_or_else(|e| e.into_inner());
+                    y.extend(eye.iter().map(|&v| q(v)));
+                    let over = y.len().saturating_sub(MAX_TRACES * kakera_core::modem::EYE_N);
+                    y.drain(..over);
+                }
                 RxEvent::Analog { .. } => rx.image_rev += 1,
                 RxEvent::BurstEnd { .. } => {
                     rx.receiving = false;

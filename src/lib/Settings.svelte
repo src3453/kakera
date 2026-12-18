@@ -184,6 +184,7 @@
           <option value="fsk4">4FSK</option>
           <option value="bpsk">BPSK (差動)</option>
           <option value="qpsk">QPSK (差動)</option>
+          <option value="gmsk">GMSK</option>
         </select>
       </label>
       <div class="grid">

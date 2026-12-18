@@ -191,6 +191,12 @@ pub fn whiten(data: &mut [u8]) {
 }
 
 pub fn rs_encode(payload: &[u8], parity: usize) -> Vec<u8> {
+    if parity == 0 {
+        // experimental no-FEC mode: the frame CRC-32 is the only protection
+        let mut cw = payload.to_vec();
+        whiten(&mut cw);
+        return cw;
+    }
     let mut cw = reed_solomon::Encoder::new(parity).encode(payload).to_vec();
     whiten(&mut cw);
     cw
@@ -200,6 +206,9 @@ pub fn rs_encode(payload: &[u8], parity: usize) -> Vec<u8> {
 pub fn rs_decode(codeword: &[u8], parity: usize) -> Option<Vec<u8>> {
     let mut cw = codeword.to_vec();
     whiten(&mut cw);
+    if parity == 0 {
+        return Some(cw);
+    }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         reed_solomon::Decoder::new(parity).correct(&mut cw, None).ok().map(|b| b.data().to_vec())
     }))
@@ -215,6 +224,9 @@ pub fn rs_decode_soft(soft: &[f32], parity: usize) -> Option<Vec<u8>> {
     let bits: Vec<u8> = soft.iter().map(|&v| (v > 0.0) as u8).collect();
     let mut cw = bits_to_bytes(&bits);
     whiten(&mut cw);
+    if parity == 0 {
+        return Some(cw);
+    }
     let dec = reed_solomon::Decoder::new(parity);
     let try_dec = |er: Option<&[u8]>| {
         let mut c = cw.clone();

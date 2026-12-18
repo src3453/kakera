@@ -59,7 +59,7 @@
     Array.from({ length: modem.lanes }, (_, i) => {
       const c = modem.first_center + i * modem.lane_spacing + offset;
       // FSK: トーン幅 + baud、PSK: ±baud の表示幅
-      const psk = modem.modulation === "bpsk" || modem.modulation === "qpsk";
+      const psk = modem.modulation === "bpsk" || modem.modulation === "qpsk" || modem.modulation === "gmsk";
       const span = modem.shift * ((modem.modulation === "fsk4" ? 4 : 2) - 1);
       return { i, x: (c / top) * 100, w: ((psk ? 2 * modem.baud : span + modem.baud) / top) * 100 };
     }),

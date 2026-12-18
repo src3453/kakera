@@ -56,13 +56,14 @@ pub struct StreamRx {
     origin: u64,
     seen: HashSet<(u64, usize, usize)>,
     seen_bursts: HashSet<u64>,
+    seen_sym: HashSet<(u64, usize)>,
     /// a burst is being received: buffer length at the last full demodulation
     open_at: Option<usize>,
 }
 
 impl StreamRx {
     pub fn new(cfg: ModemConfig) -> Self {
-        Self { cfg, buf: Vec::new(), origin: 0, seen: HashSet::new(), seen_bursts: HashSet::new(), open_at: None }
+        Self { cfg, buf: Vec::new(), origin: 0, seen: HashSet::new(), seen_bursts: HashSet::new(), seen_sym: HashSet::new(), open_at: None }
     }
     pub fn push(&mut self, x: &[f32]) {
         self.buf.extend_from_slice(x);
@@ -115,6 +116,11 @@ impl StreamRx {
                         out.push(RxEvent::Analog { slot, lane, unit, data: data.clone() });
                     }
                 }
+                RxEvent::Symbols { slot, lane, ref points, ref eye } => {
+                    if self.seen_sym.insert((burst_key, slot)) {
+                        out.push(RxEvent::Symbols { slot, lane, points: points.clone(), eye: eye.clone() });
+                    }
+                }
                 RxEvent::BurstEnd { sample, complete } => {
                     if complete {
                         open_burst_start = None;
@@ -148,6 +154,7 @@ impl StreamRx {
         self.buf.clear();
         self.seen.clear();
         self.seen_bursts.clear();
+        self.seen_sym.clear();
         self.open_at = None;
     }
 }

@@ -13,7 +13,7 @@ export type ModemConfig = {
   max_freq_offset: number;
   modulation: Modulation;
 };
-export type Modulation = "fsk2" | "fsk4" | "bpsk" | "qpsk";
+export type Modulation = "fsk2" | "fsk4" | "bpsk" | "qpsk" | "gmsk";
 export type PttMode = "vox" | "rts" | "dtr";
 export type Settings = {
   callsign: string;

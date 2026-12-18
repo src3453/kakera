@@ -8,6 +8,7 @@
   import Waterfall from "#lib/Waterfall.svelte";
   import Meter from "#lib/Meter.svelte";
   import MiniMap from "#lib/MiniMap.svelte";
+  import Scope from "#lib/Scope.svelte";
   import { fmtTime, type LogEntry, type Order, type PresetInfo, type RxStatus, type Settings as SettingsT, type TxPreview, type TxStatus } from "#lib/types.ts";
 
   let settings = $state<SettingsT | null>(null);
@@ -155,7 +156,7 @@
             save();
           }}
         >
-          {#each presets as p (p.id)}<option value={p.id}>{t(`preset.${p.id}`, { ssb: "SSB (HF, 2.1 kHz)", "ssb-fsk4": "SSB 4FSK (HF, 2.5 kHz)", "ssb-bpsk": "SSB BPSK (HF, 2.1 kHz)", "ssb-qpsk": "SSB QPSK (HF, 2.1 kHz)", fm: "FM (V/UHF, 2.4 kHz)", cable: "オーディオケーブル (17 kHz)" }[p.id] ?? p.id)}</option>{/each}
+          {#each presets as p (p.id)}<option value={p.id}>{t(`preset.${p.id}`, { ssb: "SSB (HF, 2.1 kHz)", "ssb-fsk4": "SSB 4FSK (HF, 2.5 kHz)", "ssb-bpsk": "SSB BPSK (HF, 2.1 kHz)", "ssb-qpsk": "SSB QPSK (HF, 2.1 kHz)", "ssb-gmsk": "SSB GMSK (HF, 2.1 kHz)", "ssb-single": "SSB 単一搬送波 QPSK (2.4 kHz)", "ssb-single-bpsk": "SSB 単一搬送波 BPSK (2.4 kHz)", "ssb-noecc": "SSB 誤り訂正なし (実験, 2.1 kHz)", fm: "FM (V/UHF, 2.4 kHz)", cable: "オーディオケーブル (17 kHz)" }[p.id] ?? p.id)}</option>{/each}
           {#if settings.preset === "custom"}<option value="custom">{t("preset.custom", "カスタム")}</option>{/if}
         </select>
       </label>
@@ -300,6 +301,8 @@
         </button>
         <div class="drawer" class:open={drawer} inert={!drawer}>
           <button class="close" onclick={() => (drawer = false)}>{t("rx.info", "情報")} ▼</button>
+      <div class="diag">
+      <div class="info">
       <div class="meters">
         <Meter
           label={t("rx.levelLabel", "入力")}
@@ -334,13 +337,16 @@
           {#if rx.comment}<span class="ellipsis">{rx.comment}</span>{/if}
           <span class="num">{t("rx.tiles", "{got}/{all} タイル", { got: rx.received, all: rx.tiles })}</span>
         </div>
-        {#if rx.tiles > 0}
+        {#if settings.modem.frame_parity === 0 && rx.tiles > 0 && !rx.analog}
           <MiniMap tiles={rx.tiles} width={rx.width} tileSize={rx.tile_size} missing={rx.missing} />
         {/if}
         {#if rx.missing.length && rx.bad_lanes.length}
           <div class="muted small">{t("rx.badLanes", "受信できなかったレーン")}: {rx.bad_lanes.join(", ")}</div>
         {/if}
       {/if}
+      </div>
+      <Scope modulation={settings.modem.modulation} running={!!rx?.running} />
+      </div>
 
         </div>
       </div>
@@ -604,6 +610,18 @@
   }
   .handle.open {
     visibility: hidden;
+  }
+  .diag {
+    display: flex;
+    gap: 16px;
+    align-items: flex-start;
+  }
+  .info {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
   }
   .meters {
     display: flex;
